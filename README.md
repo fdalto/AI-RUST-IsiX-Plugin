@@ -60,7 +60,6 @@ Em outro ensaio, sobre um recorte público de **24 cortes**, a inferência do **
 - [Arquitetura](ARCHITECTURE.md)
 - [Estado atual](STATUS.md)
 - [Roteiro](ROADMAP.md)
-- [Decisões técnicas](DECISIONS.md)
 - [Auditoria e catálogo do motor](docs/UPSTREAM_AUDIT.md)
 
 ## Créditos
