@@ -1,16 +1,101 @@
 # AI-RUST-IsiX-Plugin
 
+<img src="docs/images/flag-england.svg" alt="Flag of England" width="20"> [English](#english) · [Português](#português)
+
+## English
+
+A plugin for automatic CT segmentation in the **IsiX** DICOM viewer. The [Rust DICOM Station](https://github.com/alexprotom/rust-dicom-station) engine runs inference locally on the Mac, saves the masks as **DICOM SEG**, and imports the results into the source study. The plugin can also create a second series with color overlays on the CT for side-by-side review.
+
+Research and technical validation project by **Dr. Vitor Faeda Dalto, radiologist**.
+
+### Abdominal CT example
+
+![Original axial CT slice on the left and the TotalSegmentator color review series on the right](docs/images/totalsegmentator-abdome.png)
+
+*TotalSegmentator's Abdomen / Pelvis profile. The colors on the right are embedded in the review series pixels. The separate DICOM SEG file contains the masks and references to the source slices.*
+
+### Platform and available models
+
+Requires **macOS 15 or later**, an **Apple Silicon Mac (ARM64)**, and an **IsiX edition that supports plugins**. Inference can run on the **Apple GPU via Metal** or on the **CPU**. An internet connection is required to download model weights. Once installed, the models can run offline.
+
+The catalog offers **30 CT options**, including different versions and resolutions of the same model.
+
+| Category | Models and tasks |
+| --- | --- |
+| **General anatomy** | TotalSegmentator v2 and v3 (6, 3, and 1.5 mm), v3 Small (3 and 1.5 mm), body outline (6 and 1.5 mm), MONAI whole body (3 and 1.5 mm), CT-FM, and VISTA-3D |
+| **Abdomen / pelvis** | Couinaud liver segments, hepatic vessels and tumors, liver lesions, VISTA-3D lesions, renal cysts, abdominal muscles, trunk cavities, and hip implants |
+| **Spine** | Vertebral bodies and discs, and vertebral bodies by spinal level |
+| **Chest** | Lung lobes with Lungmask, pulmonary vessels and airways, pleural and pericardial effusions, and pulmonary nodules |
+| **Head** | Intracerebral hemorrhage and subdivisions of the cerebral ventricles |
+
+The Total v2 and v3 variants can suggest an anatomical profile based on the study description. You can select a different profile before running segmentation. Specialized tasks use their own model classes.
+
+### Quick start
+
+1. Follow the [installation guide in Portuguese](docs/INSTALL.md) to set up the dependencies, build, and install the plugin.
+2. Open a CT series in the 2D viewer and select **AI-RUST-IsiX-Plugin** under **Plugins → Other** (**Outros** in Portuguese).
+3. Choose a category and model. If you need the model weights, click **Instalar pesos** (Install weights). Choose **GPU (Metal)** or **CPU**, then click **Executar segmentação** (Run segmentation).
+4. Click **Abrir revisão** (Open review) or press **Control + Shift + R** with the source CT in focus to reopen the latest review series in the current session. Click **Mostrar SEG no Finder** (Show SEG in Finder) to locate `seg.dcm`.
+
+### Local benchmarks
+
+One run per model on an **Apple M4 with 24 GiB of unified memory**, using Metal and the same **183-slice abdomen / pelvis CT at 512 × 512**. Total time includes reading, inference, and export of the SEG and review pixels when output was available. Model weights were already installed, and inference ran offline. The timing excludes import into the IsiX interface.
+
+| Model | Total time | Peak memory |
+| --- | ---: | ---: |
+| TotalSegmentator v2 · 3 mm | 25.34 s | 5.55 GiB |
+| TotalSegmentator v3 · 3 mm | 25.12 s | 5.58 GiB |
+| TotalSegmentator v3 Small · 3 mm | 41.44 s | 3.94 GiB |
+| Liver segments (Couinaud) | 109.12 s | 7.84 GiB |
+| Renal cysts | 69.07 s¹ | 7.64 GiB |
+| Hepatic vessels and tumors | 131.94 s | 7.71 GiB |
+| Liver lesions | 192.58 s | 8.86 GiB |
+| Vertebral bodies and discs | 281.33 s | 7.82 GiB |
+| Vertebral bodies by spinal level | 277.43 s | 8.80 GiB |
+| MONAI whole body · 1.5 mm | 152.45 s | 6.22 GiB |
+
+¹ The model returned an empty mask in this run. Timings apply to the tested series. The anatomical accuracy of the masks requires separate evaluation.
+
+In a separate test using a publicly available subset of **24 slices**, **Total v2 · 1.5 mm** inference took **125.22 s** with the Abdomen / Pelvis profile and **315.45 s** with the Full profile. The [benchmark record](STATUS.md#benchmark-de-tc-em-apple-m4) details the outputs and pending tests.
+
+### Documentation
+
+The following project documents are in Portuguese.
+
+- [Installation and testing](docs/INSTALL.md)
+- [Architecture](ARCHITECTURE.md)
+- [Project status](STATUS.md)
+- [Roadmap](ROADMAP.md)
+- [Upstream audit and model catalog](docs/UPSTREAM_AUDIT.md)
+
+### Credits
+
+Thanks to the maintainers of the projects that provided the technical foundation and references for this integration.
+
+- [Rust DICOM Station](https://github.com/alexprotom/rust-dicom-station) — Rust inference engine and DICOM SEG export.
+- [IsiXPluginTemplate](https://github.com/ThalesMMS/IsiXPluginTemplate) — SDK, bundle structure, and plugin installer.
+- [IsiX DICOM Viewer for macOS](https://github.com/ThalesMMS/IsiX-DICOM-Viewer-macOS) — viewer and integration of derived series.
+- [DICOM-Swift](https://github.com/ThalesMMS/DICOM-Swift) — reference implementation for reading DICOM SEG and checking compatibility.
+- [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) — anatomical segmentation models and weights.
+- [TotalSegmentator for OsiriX/Horos](https://github.com/ThalesMMS/TotalSegmentator-OsiriX-Horos-Plugin) and [TotalSegmentator-MLX](https://github.com/ThalesMMS/TotalSegmentator-MLX) — references for integration and execution on Apple Silicon.
+
+---
+
+## Português
+
+[↑ English](#english)
+
 Plugin de segmentação automática de tomografias para o visor DICOM **IsiX**. O motor [Rust DICOM Station](https://github.com/alexprotom/rust-dicom-station) executa a inferência localmente no Mac, salva as máscaras como **DICOM SEG** e importa os resultados no estudo de origem. O plugin pode gerar uma segunda série com as máscaras coloridas sobre a TC para revisão lado a lado.
 
 Projeto de pesquisa e validação técnica realizado pelo **Dr. Vitor Faeda Dalto, radiologista**.
 
-## Exemplo em TC de abdome
+### Exemplo em TC de abdome
 
 ![Corte axial da TC original à esquerda e série de revisão com a segmentação colorida do TotalSegmentator à direita](docs/images/totalsegmentator-abdome.png)
 
 *Perfil Abdome / pelve do TotalSegmentator. A série de revisão à direita tem as cores gravadas nos pixels. O DICOM SEG é salvo separadamente com as máscaras e as referências aos cortes de origem.*
 
-## Plataforma e modelos disponíveis
+### Plataforma e modelos disponíveis
 
 Requer **macOS 15 ou mais recente**, um **Mac com Apple Silicon (ARM64)** e uma edição do **IsiX com suporte a plugins**. A inferência roda em **GPU Apple Metal** ou **CPU**. A conexão é usada para instalar os pesos. Depois disso, os modelos instalados podem rodar offline.
 
@@ -26,14 +111,14 @@ O catálogo tem **30 opções para TC**, incluindo versões e resoluções do me
 
 As variantes Total v2 e v3 podem sugerir um perfil anatômico pela descrição do exame. O usuário pode escolher outro perfil antes de executar. As tarefas especializadas usam as classes próprias de cada modelo.
 
-## Como usar
+### Como usar
 
 1. Siga o [guia de instalação](docs/INSTALL.md) para preparar as dependências, compilar e instalar o plugin.
 2. Abra uma série de TC no visor 2D e selecione **Plugins → Outros → AI-RUST-IsiX-Plugin**.
 3. Escolha a categoria e o modelo. Se necessário, clique em **Instalar pesos**. Selecione **GPU (Metal)** ou **CPU** e clique em **Executar segmentação**.
 4. Use **Abrir revisão** ou pressione **Control + Shift + R** com a TC original em foco para reabrir a última série de revisão nessa sessão. Use **Mostrar SEG no Finder** para localizar o arquivo `seg.dcm`.
 
-## Benchmarks locais
+### Benchmarks locais
 
 Uma execução por modelo em **Apple M4 com 24 GiB de memória unificada**, usando Metal e a mesma **TC de abdome / pelve com 183 cortes de 512 × 512**. O tempo total inclui leitura, inferência e exportação do SEG e dos pixels de revisão quando houve saída. Os pesos já estavam instalados e a inferência ocorreu offline. A medição exclui a importação na interface do IsiX.
 
@@ -54,7 +139,7 @@ Uma execução por modelo em **Apple M4 com 24 GiB de memória unificada**, usan
 
 Em outro ensaio, sobre um recorte público de **24 cortes**, a inferência do **Total v2 · 1,5 mm** levou **125,22 s** com o perfil Abdome / pelve e **315,45 s** com o perfil Completo. O [registro de benchmark](STATUS.md#benchmark-de-tc-em-apple-m4) detalha as saídas e os testes pendentes.
 
-## Documentação
+### Documentação
 
 - [Instalação e testes](docs/INSTALL.md)
 - [Arquitetura](ARCHITECTURE.md)
@@ -62,7 +147,7 @@ Em outro ensaio, sobre um recorte público de **24 cortes**, a inferência do **
 - [Roteiro](ROADMAP.md)
 - [Auditoria e catálogo do motor](docs/UPSTREAM_AUDIT.md)
 
-## Créditos
+### Créditos
 
 Agradecimentos aos mantenedores dos projetos que forneceram a base técnica e as referências para esta integração.
 

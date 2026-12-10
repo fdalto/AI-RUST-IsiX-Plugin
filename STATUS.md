@@ -123,3 +123,4 @@ A sessão de medição foi interrompida antes de registrar um tempo para CT-FM e
 - O README inclui o catálogo de TC, as medições concluídas no M4 e o exemplo de revisão colorida do perfil Abdome / pelve.
 - O build ARM64 da versão 1.7 passou na verificação de bundle do SDK. O instalador encontrou o IsiX em execução. A troca da instalação local fica pendente até encerrar o visualizador.
 - As decisões internas são mantidas em arquivo local. A documentação pública registra a plataforma e o hardware de referência usados nos benchmarks.
+- O README público reúne o guia em inglês e a versão em português, com navegação entre os idiomas.
