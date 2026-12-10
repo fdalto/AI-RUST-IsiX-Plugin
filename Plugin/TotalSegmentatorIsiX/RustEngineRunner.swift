@@ -14,8 +14,11 @@ struct SegmentationModel: Decodable, Sendable {
     let profiles: Bool
     let downloadBytes: Int64
     let classes: Int
+    /// Absent in the catalog of an engine from before 1.8.
+    let halfPrecision: Bool?
 
     var ready: Bool { downloadBytes == 0 }
+    var runsInHalfPrecision: Bool { halfPrecision == true }
 }
 
 enum AnatomicalProfile: String, CaseIterable, Encodable, Sendable {
@@ -83,6 +86,7 @@ struct EngineResult: Decodable, Sendable {
     let profile: String?
     let submodels: [String]?
     let backend: String
+    let precision: String?
     let loadSeconds: Double
     let inferenceSeconds: Double
     let exportSeconds: Double
@@ -128,8 +132,9 @@ struct RustEngineRunner: Sendable {
 
     /// Runs the model once on a synthetic volume so that the GPU kernel
     /// measurements of the first use are done now and kept with the weights.
-    func warmUp(for model: SegmentationModel) async throws {
-        try await execute(["warmup", weights.path, "gpu", model.key])
+    /// `device` is `gpu`, or `gpu-half` for the half-precision kernels.
+    func warmUp(for model: SegmentationModel, device: String = "gpu") async throws {
+        try await execute(["warmup", weights.path, device, model.key])
     }
 
     func segment(_ manifest: SeriesManifest, backend: String, preview: Bool, in directory: URL,

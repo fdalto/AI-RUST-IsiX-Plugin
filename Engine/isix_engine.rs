@@ -79,6 +79,12 @@ impl CatalogEntry {
     }
 }
 
+// Half precision changes the nnU-Net networks only; the other engines run in
+// f32 whatever the device asks.
+fn runs_in_half(model: &AutoModel) -> bool {
+    matches!(model, AutoModel::Nn(_))
+}
+
 fn catalog_entry(key: &str) -> Result<&'static CatalogEntry> {
     CATALOG.iter().find(|entry| entry.key == key).context("unsupported model")
 }
@@ -93,7 +99,7 @@ fn catalog(root: &Path) -> Result<Value> {
         Ok(json!({
             "key": entry.key, "title": entry.title, "group": entry.group,
             "profiles": entry.profiles, "downloadBytes": model.download_needed(None, root),
-            "classes": classes,
+            "classes": classes, "halfPrecision": runs_in_half(&model),
         }))
     }).collect::<Result<Vec<_>>>()?;
     Ok(json!({ "contract": CONTRACT, "models": models }))
@@ -188,12 +194,24 @@ fn run(args: &[String]) -> Result<()> {
     }
 }
 
+// `gpu-half` runs the nnU-Net networks in f16 (the RDS's `RDS_GPU_HALF`, read
+// once, when the first network is put on the GPU). The argument decides it,
+// not the caller's environment. Called before any thread is started.
 fn device_pref(device: &str) -> Result<DevicePref> {
-    Ok(match device {
-        "cpu" => DevicePref::Cpu,
-        "gpu" => DevicePref::Gpu,
+    let (device, half) = match device {
+        "cpu" => (DevicePref::Cpu, false),
+        "gpu" => (DevicePref::Gpu, false),
+        "gpu-half" => (DevicePref::Gpu, true),
         _ => bail!("device"),
-    })
+    };
+    if half { std::env::set_var("RDS_GPU_HALF", "1") } else { std::env::remove_var("RDS_GPU_HALF") }
+    Ok(device)
+}
+
+// The precision the network ran in, for the result.
+fn precision(model: &AutoModel, device: &str) -> &'static str {
+    let half = std::env::var("RDS_GPU_HALF").is_ok_and(|value| value == "1");
+    if half && runs_in_half(model) && device.starts_with("GPU") { "f16" } else { "f32" }
 }
 
 // The GPU kernels are chosen by measuring candidates on the first use of each
@@ -213,13 +231,18 @@ fn keep_autotune(root: &Path) {
 fn warmup(root: &Path, device: DevicePref, key: &str) -> Result<()> {
     let start = Instant::now();
     let model = catalog_entry(key)?.model()?;
+    if std::env::var_os("RDS_GPU_HALF").is_some() && !runs_in_half(&model) {
+        // Nothing to measure: this model has no f16 kernels.
+        println!("{}", json!({ "contract": CONTRACT, "model": key, "precision": "f32", "seconds": 0.0 }));
+        return Ok(());
+    }
     if model.download_needed(None, root) != 0 { return Err(Failure("weights").into()); }
     let volume = warmup_volume();
     let options = RunOptions { device, parts: None };
     let result = model.run(&volume, &options, root, &Progress::default()).map_err(|_| Failure("inference"))?;
     println!("{}", json!({
         "contract": CONTRACT, "model": key, "backend": result.device,
-        "seconds": start.elapsed().as_secs_f64()
+        "precision": precision(&model, &result.device), "seconds": start.elapsed().as_secs_f64()
     }));
     Ok(())
 }
@@ -402,7 +425,7 @@ fn segment(root: &Path, device: DevicePref, manifest: &Path, output: &Path) -> R
     let metadata = json!({
         "contract": CONTRACT, "study": study_uid, "series": series_uid,
         "segSeries": seg.series_instance_uid, "model": model.key(), "profile": profile,
-        "submodels": submodels, "backend": result.device,
+        "submodels": submodels, "backend": result.device, "precision": precision(&model, &result.device),
         "loadSeconds": load_seconds, "inferenceSeconds": result.elapsed_secs,
         "exportSeconds": export.elapsed().as_secs_f64(),
         "preview": preview, "previewSeries": preview_series, "previewDescription": review_description, "dimensions": volume.dims, "orderedSOPs": uids,
@@ -643,6 +666,7 @@ mod tests {
             assert_eq!(model.modality(), Modality::Ct);
             assert!(matches!(model.licence(), Licence::Apache2 | Licence::NvidiaOpenModel));
             assert!((1..=255).contains(&model.classes().len()));
+            assert_eq!(runs_in_half(&model), !matches!(model, AutoModel::SegRes(_) | AutoModel::Vista(_) | AutoModel::Lungmask(_)));
             if entry.profiles {
                 for profile in ["head", "abdomen", "thorax", "spine"] {
                     let labels = profile_labels(&model, profile).unwrap();

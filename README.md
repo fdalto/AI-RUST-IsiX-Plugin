@@ -36,7 +36,7 @@ The Total v2 and v3 variants can suggest an anatomical profile based on the stud
 
 1. Follow the [installation guide in Portuguese](docs/INSTALL.md) to set up the dependencies, build, and install the plugin.
 2. Open a CT series in the 2D viewer and select **AI-RUST-IsiX-Plugin** under **Plugins → Other** (**Outros** in Portuguese).
-3. Choose a category and model. If you need the model weights, click **Instalar pesos** (Install weights); the plugin then runs the model once on a synthetic volume so that the first segmentation starts with its GPU kernels already chosen. Choose **GPU (Metal)** or **CPU**, then click **Executar segmentação** (Run segmentation).
+3. Choose a category and model. If you need the model weights, click **Instalar pesos** (Install weights); the plugin then runs the model on a synthetic volume (twice for TotalSegmentator models, in f32 and in f16) so that the first segmentation starts with its GPU kernels already chosen. Choose **GPU (Metal)** or **CPU**, then click **Executar segmentação** (Run segmentation). With the GPU and a TotalSegmentator (nnU-Net) model, **Meia precisão** (half precision) runs the network in f16: about a third faster at 1.5 mm, with some voxels at the borders of the structures labelled differently. It is off by default.
 4. To also get the color review series, check its option before running (off by default: it adds about ten seconds per run). Click **Abrir revisão** (Open review) or press **Control + Shift + R** with the source CT in focus to reopen the latest review series in the current session. Click **Mostrar SEG no Finder** (Show SEG in Finder) to locate `seg.dcm`.
 
 ### Local benchmarks
@@ -122,7 +122,7 @@ As variantes Total v2 e v3 podem sugerir um perfil anatômico pela descrição d
 
 1. Siga o [guia de instalação](docs/INSTALL.md) para preparar as dependências, compilar e instalar o plugin.
 2. Abra uma série de TC no visor 2D e selecione **Plugins → Outros → AI-RUST-IsiX-Plugin**.
-3. Escolha a categoria e o modelo. Se necessário, clique em **Instalar pesos**; em seguida, o plugin roda o modelo uma vez num volume sintético para que a primeira segmentação já comece com os kernels da GPU escolhidos. Selecione **GPU (Metal)** ou **CPU** e clique em **Executar segmentação**.
+3. Escolha a categoria e o modelo. Se necessário, clique em **Instalar pesos**; em seguida, o plugin roda o modelo num volume sintético (duas vezes nos modelos TotalSegmentator, em f32 e em f16) para que a primeira segmentação já comece com os kernels da GPU escolhidos. Selecione **GPU (Metal)** ou **CPU** e clique em **Executar segmentação**. Com a GPU e um modelo TotalSegmentator (nnU-Net), **Meia precisão** roda a rede em f16: cerca de um terço mais rápido a 1,5 mm, com alguns voxels nas bordas das estruturas rotulados de outro modo. Vem desmarcada.
 4. Para gerar também a série de revisão colorida, marque a opção antes de executar (desmarcada por padrão: acrescenta cerca de dez segundos por execução). Use **Abrir revisão** ou pressione **Control + Shift + R** com a TC original em foco para reabrir a última série de revisão nessa sessão. Use **Mostrar SEG no Finder** para localizar o arquivo `seg.dcm`.
 
 ### Benchmarks locais

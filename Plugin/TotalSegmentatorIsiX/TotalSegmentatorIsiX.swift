@@ -103,6 +103,10 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
                 panel?.showWarmingUp(model)
                 // Not required: without it the first segmentation measures the kernels.
                 try? await engine.warmUp(for: model)
+                if model.runsInHalfPrecision, !Task.isCancelled {
+                    panel?.showWarmingUp(model, halfPrecision: true)
+                    try? await engine.warmUp(for: model, device: "gpu-half")
+                }
                 message = "Pesos instalados para \(model.title)."
             } catch is CancellationError {
                 message = "Instalação dos pesos cancelada."
@@ -209,8 +213,9 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
         if let submodels = result.submodels, !submodels.isEmpty {
             panel?.log("Submodelos executados: \(submodels.joined(separator: ", ")).")
         }
-        panel?.log(String(format: "Motor concluído em %@. Leitura %.2f s, inferência %.2f s, exportação %.2f s.",
-                          result.backend, result.loadSeconds, result.inferenceSeconds, result.exportSeconds))
+        let precision = result.precision == "f16" ? ", meia precisão" : ""
+        panel?.log(String(format: "Motor concluído em %@%@. Leitura %.2f s, inferência %.2f s, exportação %.2f s.",
+                          result.backend, precision, result.loadSeconds, result.inferenceSeconds, result.exportSeconds))
         panel?.log("SEG e metadados salvos. Use Mostrar SEG no Finder.")
     }
 
@@ -265,7 +270,8 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
         }
         let elapsed = started.duration(to: .now).components.seconds
         let summary = indexed?.isEmpty == false ? "DICOM SEG importado" : "SEG salvo • série ainda não localizada na base"
-        finish("\(summary) • \(result.backend) • \(elapsed) s")
+        let precision = result.precision == "f16" ? ", meia precisão" : ""
+        finish("\(summary) • \(result.backend)\(precision) • \(elapsed) s")
     }
 
     private struct ReviewVolume: Sendable {

@@ -21,6 +21,8 @@ free_kib="$(df -Pk "$models" | awk 'END {print $4}')"
 "$binary" status "$models" "$model"
 # Measures the GPU kernels now rather than in the first segmentation.
 "$binary" warmup "$models" gpu "$model" || echo "Ajuste da GPU não concluído; a primeira segmentação fará as medições." >&2
+# The same for the half-precision kernels; the engine skips models without them.
+"$binary" warmup "$models" gpu-half "$model" || echo "Ajuste de meia precisão não concluído." >&2
 if [[ "$minimum_kib" -gt 0 ]]; then
     (
         cd "$models"

@@ -31,6 +31,10 @@ final class SegmentationWindow: NSWindowController {
     private let console = NSTextView()
     private let preview = NSButton(checkboxWithTitle: "Gerar série de revisão com overlay colorido", target: nil, action: nil)
     var wantsPreview: Bool { preview.state == .on }
+    private let halfPrecision = NSButton(checkboxWithTitle: "Meia precisão", target: nil, action: nil)
+    private var offersHalfPrecision: Bool {
+        backend.indexOfSelectedItem == 0 && selectedModel?.runsInHalfPrecision == true
+    }
 
     private var savedFile: URL?
     private var diagnosticsStarted: ContinuousClock.Instant?
@@ -72,6 +76,12 @@ final class SegmentationWindow: NSWindowController {
         // per voxel, so it is asked for rather than made every time.
         preview.state = .off
         backend.addItems(withTitles: ["GPU (Metal)", "CPU"])
+        backend.target = self
+        backend.action = #selector(backendChanged)
+        // Off by default: f16 moves some labels at the borders of the structures.
+        halfPrecision.state = .off
+        halfPrecision.isEnabled = false
+        halfPrecision.toolTip = "Executa as redes nnU-Net em f16 na GPU: cerca de um terço mais rápido a 1,5 mm e menos memória. Alguns voxels nas bordas das estruturas podem mudar de rótulo."
         execute.title = "Executar segmentação"
         execute.bezelStyle = .rounded
         execute.target = self
@@ -112,7 +122,7 @@ final class SegmentationWindow: NSWindowController {
         scroll.widthAnchor.constraint(equalToConstant: 530).isActive = true
         scroll.heightAnchor.constraint(equalToConstant: 140).isActive = true
 
-        let backendRow = NSStackView(views: [NSTextField(labelWithString: "Backend"), backend])
+        let backendRow = NSStackView(views: [NSTextField(labelWithString: "Backend"), backend, halfPrecision])
         let buttons = NSStackView(views: [execute, installWeights, cancelButton, activity])
         let help = NSTextField(wrappingLabelWithString:
             "A série com sufixo _TotalSegmentator abre automaticamente após a importação no estudo. Para reabrir a revisão, clique em Abrir revisão ou pressione ⌃⇧R na TC de origem, na mesma sessão. Para a máscara editável, clique em Copiar pasta do SEG. Na TC 2D, abra Superfícies SEG… → Importar SEG…, pressione ⌘⇧G, cole o caminho e selecione seg.dcm.")
@@ -167,6 +177,10 @@ final class SegmentationWindow: NSWindowController {
         modelChanged()
     }
 
+    @objc private func backendChanged() {
+        updateControls(busy: false)
+    }
+
     @objc private func profileChanged() {
         profileIndex = profiles.indexOfSelectedItem
     }
@@ -191,6 +205,7 @@ final class SegmentationWindow: NSWindowController {
         folder.isEnabled = !busy
         preview.isEnabled = !busy
         backend.isEnabled = !busy
+        halfPrecision.isEnabled = !busy && offersHalfPrecision
         cancelButton.isEnabled = busy
         if busy { activity.startAnimation(nil) } else { activity.stopAnimation(nil) }
     }
@@ -207,8 +222,10 @@ final class SegmentationWindow: NSWindowController {
         updateControls(busy: true)
     }
 
-    func showWarmingUp(_ model: SegmentationModel) {
-        status.stringValue = "Ajustando os kernels da GPU para \(model.title)…"
+    func showWarmingUp(_ model: SegmentationModel, halfPrecision: Bool = false) {
+        status.stringValue = halfPrecision
+            ? "Ajustando os kernels de meia precisão para \(model.title)…"
+            : "Ajustando os kernels da GPU para \(model.title)…"
         log(status.stringValue)
     }
 
@@ -221,7 +238,8 @@ final class SegmentationWindow: NSWindowController {
         openReviewAction = nil
         openReview.isEnabled = false
         let profile = selectedModel?.profiles == true ? " · \(selectedProfile.title)" : ""
-        log("Iniciando \(selectedModel?.title ?? "")\(profile) · \(backend.titleOfSelectedItem ?? "").")
+        let precision = offersHalfPrecision && halfPrecision.state == .on ? " · meia precisão" : ""
+        log("Iniciando \(selectedModel?.title ?? "")\(profile) · \(backend.titleOfSelectedItem ?? "")\(precision).")
         status.stringValue = "Preparando a série e executando a segmentação…"
         updateControls(busy: true)
     }
@@ -304,7 +322,9 @@ final class SegmentationWindow: NSWindowController {
     @objc private func run() {
         guard let model = selectedModel, model.ready else { return }
         do {
-            try start(model, selectedProfile, backend.indexOfSelectedItem == 0 ? "gpu" : "cpu")
+            let device = backend.indexOfSelectedItem != 0 ? "cpu"
+                : offersHalfPrecision && halfPrecision.state == .on ? "gpu-half" : "gpu"
+            try start(model, selectedProfile, device)
         } catch let failure as PluginFailure {
             status.stringValue = failure.message
             log(status.stringValue)
