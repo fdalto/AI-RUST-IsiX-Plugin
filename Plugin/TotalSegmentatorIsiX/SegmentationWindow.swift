@@ -67,7 +67,10 @@ final class SegmentationWindow: NSWindowController {
         installWeights.target = self
         installWeights.action = #selector(installSelectedWeights)
         installWeights.isEnabled = false
-        preview.state = .on
+        // The review series costs about ten seconds per run in the host (one RGB
+        // image per slice, written and imported) and a temporary file of 4 bytes
+        // per voxel, so it is asked for rather than made every time.
+        preview.state = .off
         backend.addItems(withTitles: ["GPU (Metal)", "CPU"])
         execute.title = "Executar segmentação"
         execute.bezelStyle = .rounded
@@ -202,6 +205,11 @@ final class SegmentationWindow: NSWindowController {
         status.stringValue = "Baixando e preparando os pesos de \(model.title)…"
         log(status.stringValue)
         updateControls(busy: true)
+    }
+
+    func showWarmingUp(_ model: SegmentationModel) {
+        status.stringValue = "Ajustando os kernels da GPU para \(model.title)…"
+        log(status.stringValue)
     }
 
     func showRunning() {

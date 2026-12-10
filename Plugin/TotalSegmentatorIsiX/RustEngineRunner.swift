@@ -126,6 +126,12 @@ struct RustEngineRunner: Sendable {
         try await execute(["provision", weights.path, model.key])
     }
 
+    /// Runs the model once on a synthetic volume so that the GPU kernel
+    /// measurements of the first use are done now and kept with the weights.
+    func warmUp(for model: SegmentationModel) async throws {
+        try await execute(["warmup", weights.path, "gpu", model.key])
+    }
+
     func segment(_ manifest: SeriesManifest, backend: String, preview: Bool, in directory: URL,
                  cancelled: @Sendable () -> Bool,
                  report: @Sendable (String) async -> Void) async throws -> EngineResult {

@@ -1,6 +1,6 @@
 # Estado atual
 
-Atualizado em 6 de dezembro de 2026. O projeto está na Etapa 1.
+Atualizado em 10 de dezembro de 2026. O projeto está na Etapa 1.
 
 ## Implementação
 
@@ -124,3 +124,49 @@ A sessão de medição foi interrompida antes de registrar um tempo para CT-FM e
 - O build ARM64 da versão 1.7 passou na verificação de bundle do SDK. O instalador encontrou o IsiX em execução. A troca da instalação local fica pendente até encerrar o visualizador.
 - As decisões internas são mantidas em arquivo local. A documentação pública registra a plataforma e o hardware de referência usados nos benchmarks.
 - O README público reúne o guia em inglês e a versão em português, com navegação entre os idiomas.
+
+## Versão 1.8 — desempenho e sintaxes de transferência
+
+- **GPU Apple.** Os kernels passam a ser compilados em MSL, e as convoluções 3 × 3 × 3 usam o GEMM implícito do Burn com instruções de matriz do Metal (`Engine/rds-metal-convolutions.patch`). Os blocos de 32 canais recebem filtros nulos até 64, o mínimo desses kernels. As convoluções transpostas continuam como multiplicação de matrizes. Os rótulos são idênticos aos da 1.7, voxel a voxel, em duas TCs públicas, a 3 e a 1,5 mm: Cenovix (361 cortes) e Pelvix (355 cortes de 0,7 mm).
+- **Sintaxes de transferência.** Os cortes que o dicom-rs do RDS não lê passam pelo DICOM-Rust (`Engine/rds-dicom-rust-codecs.patch`). A Cenovix como foi publicada, em JPEG 2000 (`.4.91`, 12 bits), antes recusada, gera os mesmos rótulos da cópia sem compressão.
+- **Espaçamento arredondado.** A Pelvix grava 0,7 mm com quatro casas decimais. A mediana das diferenças acumulava 0,014 mm de erro no último corte, e o adaptador recusava a série por geometria. O passo ajustado por mínimos quadrados (`Engine/rds-slice-spacing.patch`) dá os mesmos rótulos da cópia com posições exatas.
+- **Primeiro uso.** Com o cache de kernels vazio, a primeira inferência de 3 mm levava cerca de 35 s a mais. O comando `warmup` faz essas medições depois de **Instalar pesos** e em `Scripts/provision-models.sh`, e o cache fica em `models/cubecl-autotune/` (`Engine/rds-autotune-cache.patch`). Num cache vazio, o aquecimento do modelo de 3 mm levou 38,5 s, e o de 1,5 mm, 8,5 s em seguida. A primeira segmentação depois disso levou 1,04 s de inferência.
+- **Série de revisão desmarcada por padrão.** Ela acrescentava de 10 a 11 s por execução no IsiX.
+- **Mensagem de erro.** Um corte ilegível passava como erro de geometria. Agora o motor sai com o código de série.
+- `RDS_GPU_HALF=1` executa a rede em meia precisão: 11,09 s de inferência na Cenovix a 1,5 mm e pico de 5,24–5,48 GiB, contra 15,84–17,22 s e 6,3 GiB em f32. Fica desligado porque os rótulos mudam nas bordas (Dice médio 0,9997, mínimo 0,9974, contra f32).
+
+### Medições no Apple M4 Pro
+
+Motor sozinho, Metal, cache de kernels preenchido, duas execuções alternadas por célula. Tempo de inferência e pico de footprint de `time -l`.
+
+| TC | Modelo | 1.7 | 1.8 |
+| --- | --- | ---: | ---: |
+| Cenovix, 361 cortes | 3 mm | 1,57–1,68 s · 4,99 GiB | 1,02–1,12 s · 3,84 GiB |
+| Cenovix | 1,5 mm | 30,46–30,86 s · 9,97–10,25 GiB | 15,84–17,22 s · 6,32–6,33 GiB |
+| Pelvix, 355 cortes de 0,7 mm | 3 mm | recusada; 2,78–2,79 s · 5,22 GiB na cópia com posições exatas | 1,61–1,62 s · 4,05 GiB |
+| Pelvix | 1,5 mm | recusada; 59,81–60,06 s · 10,25–10,27 GiB na cópia com posições exatas | 30,92–32,01 s · 6,63–6,65 GiB |
+
+No IsiX, do clique em **Executar segmentação** ao fim da importação do SEG, com a série de revisão desmarcada:
+
+| TC | Modelo | 1.7, padrão (com revisão) | 1.7, sem revisão | 1.8, padrão (sem revisão) | 1.8, com revisão |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cenovix | 3 mm | 14,95–15,80 s | 4,47–4,73 s | 4,07–4,52 s | 14,23 s |
+| Cenovix | 1,5 mm | 44,72–45,34 s | 33,72 s | 19,19–19,33 s | 29,44 s |
+| Pelvix | 3 mm | recusada (geometria) | recusada | 4,07–4,21 s | — |
+| Pelvix | 1,5 mm | recusada (geometria) | recusada | 33,69–33,75 s | — |
+| Cenovix em JPEG 2000 | 3 mm | recusada (série ilegível) | recusada | 4,30 s | — |
+| Cenovix em JPEG 2000 | 1,5 mm | recusada (série ilegível) | recusada | 19,51 s | — |
+
+A 3 mm, o motor responde por cerca de 1,7 s do total (leitura 0,23 s, inferência 1,2 s, exportação 0,25 s); o restante é a importação do SEG binário de 7.185 quadros e a abertura no IsiX.
+
+### Verificado
+
+- `Scripts/build-engine.sh` e `Scripts/build-engine.sh test` com `--locked`: 7 testes do adaptador passaram. `Scripts/build-plugin.sh` passou na verificação do template.
+- Testes do RDS: passo ajustado em série uniforme e mediana em série irregular; série sintética em JPEG 2000, HTJ2K, JPEG-LS, JPEG lossless, JPEG XL e RLE com o mesmo volume da série nativa; JPEG 2000 sem sinal num corte com sinal; JPEG de 12 bits com perdas próximo da série sem compressão. O teste de GPU contra CPU passou nos caminhos `implicit`, `gemm` e `direct` e em meia precisão.
+- No IsiX de desenvolvimento, com perfil isolado: as execuções da tabela acima, com DICOM SEG importado em todas; e o botão **Instalar pesos** com um motor de teste que declara os pesos de 3 mm ausentes, que chamou `provision`, mostrou «Ajustando os kernels da GPU…», chamou `warmup` e terminou com «Pesos instalados».
+
+### Pendências
+
+- Medir num Mac com GPU de outra geração (M1 a M3). O caminho novo depende das instruções de matriz do Metal, presentes desde o M1, e cada GPU faz suas próprias medições de kernels.
+- JPEG 2000 Part 2 de quadro único (`.92`/`.93`) não é decodificado pelo DICOM-Rust 0.1.0.
+- O SEG binário tem um quadro por segmento e corte com máscara (7.185 na Cenovix a 3 mm). A importação no IsiX responde pela maior parte do tempo que resta a 3 mm.

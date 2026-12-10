@@ -1,0 +1,54 @@
+diff --git a/crates/rds-engines/src/nn/device.rs b/crates/rds-engines/src/nn/device.rs
+index ab57fec..0cf6c46 100644
+--- a/crates/rds-engines/src/nn/device.rs
++++ b/crates/rds-engines/src/nn/device.rs
+@@ -650,6 +650,34 @@ pub mod memory {
+     pub fn release_all() {}
+ }
+ 
++/// Keeps the kernel autotune results of cubecl in `dir`, unless a
++/// `cubecl.toml` (or `CUBECL_*` variable) already chose where they go.
++///
++/// cubecl measures the candidate kernels of every new shape once and keeps
++/// the winner in a cache; a run with an empty cache spends seconds per
++/// network on those measurements. By default that cache is `target/` of
++/// the Cargo project above the working directory, or the user's cache
++/// folder (which the system may empty) when there is none. An application
++/// that runs from a folder of its own can keep it there instead, and fill
++/// it once ahead of the first real run. To be called before the first GPU
++/// work of the process: the configuration is read once and then fixed.
++/// Returns `false` when it was already read or set.
++#[cfg(feature = "gpu")]
++pub fn keep_autotune_in(dir: &std::path::Path) -> bool {
++    use burn::cubecl::config::{cache::CacheConfig, CubeClRuntimeConfig, RuntimeConfig};
++    let mut config = CubeClRuntimeConfig::from_current_dir().override_from_env();
++    if matches!(config.autotune.cache, CacheConfig::Target) {
++        config.autotune.cache = CacheConfig::File(dir.to_path_buf());
++    }
++    std::panic::catch_unwind(|| CubeClRuntimeConfig::set(config)).is_ok()
++}
++
++/// Without the `gpu` feature nothing is autotuned.
++#[cfg(not(feature = "gpu"))]
++pub fn keep_autotune_in(_dir: &std::path::Path) -> bool {
++    true
++}
++
+ /// The message a panic carried, for an error the user reads.
+ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+     if let Some(s) = payload.downcast_ref::<&str>() {
+diff --git a/docs/auto-segmentation.md b/docs/auto-segmentation.md
+index 9996b40..88e406f 100644
+--- a/docs/auto-segmentation.md
++++ b/docs/auto-segmentation.md
+@@ -432,7 +432,9 @@ is off by default. The first
+ run of a model on a new GPU, or at a new patch size, autotunes its kernels
+ (10 to 15 s more); the choice is cached in the user's cache folder (`cubecl/autotune`
+ there: `%LOCALAPPDATA%\cubecl` on Windows; `target/autotune` when run
+-through cargo) and later runs start tuned.
++through cargo) and later runs start tuned. A program that runs the engines
++from a folder of its own can keep that cache there with
++`nn::device::keep_autotune_in`, called before the first GPU work.
+ 
+ ### Run times
+ 

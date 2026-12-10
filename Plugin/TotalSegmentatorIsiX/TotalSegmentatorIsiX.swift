@@ -100,6 +100,9 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
             let message: String
             do {
                 try await engine.installWeights(for: model)
+                panel?.showWarmingUp(model)
+                // Not required: without it the first segmentation measures the kernels.
+                try? await engine.warmUp(for: model)
                 message = "Pesos instalados para \(model.title)."
             } catch is CancellationError {
                 message = "Instalação dos pesos cancelada."

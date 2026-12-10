@@ -15,8 +15,12 @@ case "${1:-build}" in
 esac
 stage="$PWD/build/rds-source"
 mkdir -p "$stage"
-rsync -ac --exclude=.git --exclude=target --exclude=data-test "$source/" "$stage/"
-patch -d "$stage" -p1 < Engine/rds-label-map.patch
+# --delete: the files the patches create must not survive into the next build.
+rsync -ac --delete --exclude=.git --exclude=target --exclude=data-test "$source/" "$stage/"
+# Applied in this order; each patch carries its own Cargo.lock entries.
+for adaptation in label-map slice-spacing dicom-rust-codecs metal-convolutions autotune-cache; do
+    patch -d "$stage" -p1 --quiet < "Engine/rds-$adaptation.patch"
+done
 cp Engine/isix_engine.rs "$stage/examples/isix_engine.rs"
 export CARGO_TARGET_DIR="$PWD/build/rds-target"
 cargo "${1:-build}" --manifest-path "$stage/Cargo.toml" --locked --release --example isix_engine

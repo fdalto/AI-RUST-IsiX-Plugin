@@ -1,0 +1,595 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b39b632..21b6342 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2656,6 +2656,24 @@ dependencies = [
+  "tracing",
+ ]
+ 
++[[package]]
++name = "dicom-rust"
++version = "0.1.0"
++source = "git+https://github.com/ThalesMMS/DICOM-Rust?tag=v0.1.0#366b461a569df95242217e369734c0aadb7bb91a"
++dependencies = [
++ "chrono",
++ "fs4",
++ "md-5",
++ "memmap2",
++ "regex",
++ "rustix 1.1.4",
++ "sha2",
++ "unicode-general-category",
++ "unicode-normalization",
++ "uuid",
++ "windows-sys 0.61.2",
++]
++
+ [[package]]
+ name = "dicom-transfer-syntax-registry"
+ version = "0.10.0"
+@@ -3443,6 +3461,16 @@ dependencies = [
+  "tokio",
+ ]
+ 
++[[package]]
++name = "fs4"
++version = "0.13.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8640e34b88f7652208ce9e88b1a37a2ae95227d84abec377ccd3c5cfeb141ed4"
++dependencies = [
++ "rustix 1.1.4",
++ "windows-sys 0.59.0",
++]
++
+ [[package]]
+ name = "futures"
+ version = "0.3.34"
+@@ -5138,6 +5166,16 @@ dependencies = [
+  "rayon",
+ ]
+ 
++[[package]]
++name = "md-5"
++version = "0.10.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
++dependencies = [
++ "cfg-if",
++ "digest",
++]
++
+ [[package]]
+ name = "md5"
+ version = "0.8.1"
+@@ -6731,6 +6769,7 @@ dependencies = [
+  "dicom-dictionary-std",
+  "dicom-object",
+  "dicom-pixeldata",
++ "dicom-rust",
+  "dicom-transfer-syntax-registry",
+  "egui",
+  "futures-util",
+diff --git a/crates/rds-domain/Cargo.toml b/crates/rds-domain/Cargo.toml
+index 0c8082a..92ef13d 100644
+--- a/crates/rds-domain/Cargo.toml
++++ b/crates/rds-domain/Cargo.toml
+@@ -21,6 +21,9 @@ dicom-core = "0.10"
+ dicom-dictionary-std = "0.10"
+ dicom-object = "0.10"
+ dicom-pixeldata = { version = "0.10", features = ["native", "rayon"] }
++# JPEG 2000, HTJ2K, JPEG-LS, 12-bit JPEG and JPEG XL, which dicom-pixeldata
++# decodes only through C and C++ libraries (see src/extra_codecs.rs).
++dicom-rust = { git = "https://github.com/ThalesMMS/DICOM-Rust", tag = "v0.1.0", default-features = false, features = ["codecs"] }
+ dicom-transfer-syntax-registry = "0.10"  # read data sets that carry no file meta group (see dicomfile.rs)
+ # The DRR workflow step writes its renderings as PNG.
+ image = { version = "0.25", default-features = false, features = ["png"] }
+diff --git a/crates/rds-domain/src/extra_codecs.rs b/crates/rds-domain/src/extra_codecs.rs
+new file mode 100644
+index 0000000..f3c42fd
+--- /dev/null
++++ b/crates/rds-domain/src/extra_codecs.rs
+@@ -0,0 +1,457 @@
++//! Pixel data in the compressed transfer syntaxes dicom-rs is not built
++//! with here: JPEG 2000 and High-Throughput JPEG 2000 (`.4.90`, `.4.91`,
++//! `.4.201`-`.4.203`), JPEG-LS (`.4.80`, `.4.81`), 12-bit JPEG
++//! (`.4.51`, which jpeg-decoder refuses) and JPEG XL (`.4.110`-`.4.112`).
++//!
++//! dicom-pixeldata is compiled with its `native` codecs only (8-bit JPEG,
++//! JPEG Lossless and RLE): its JPEG 2000 and JPEG-LS adapters need
++//! OpenJPEG and CharLS, C and C++ libraries. A series in one of those
++//! syntaxes used to have every slice skipped. The loader still tries
++//! dicom-rs first; a slice it cannot decode comes here, to the decoders of
++//! DICOM-Rust (`dicom-rust`, pure Rust, no unsafe in its codecs).
++//!
++//! A JPEG 2000 codestream that says unsigned while Pixel Representation
++//! says signed is common in the field (the encoder was given the stored
++//! bits as they are). DICOM-Rust's file-level decoder refuses it; such a
++//! frame is decoded again through its codec-level entry point with the
++//! samples reinterpreted as signed, as OpenJPEG-based readers do.
++//!
++//! The stored values are mapped by the modality LUT the way the loader maps
++//! dicom-rs's output (`ModalityLutOption::Default`): slope × stored +
++//! intercept in `f64`, narrowed to `f32`, rounded and clamped to `i16`. A
++//! slope of 1 and an integer intercept land on the same integers as the
++//! loader's direct path, so a slice decoded either way gives the same
++//! volume, which the tests below check through every syntax.
++
++use std::path::Path;
++
++use anyhow::{anyhow, bail, Context, Result};
++use dicom_dictionary_std::tags;
++use dicom_object::DefaultDicomObject;
++use dicom_rust::codec::jpeg2000;
++use dicom_rust::net::ul::Ctx;
++use dicom_rust::pixel::frame_reader::{FrameReader, FrameReaderOptions};
++use dicom_rust::pixel::transcode::DecoderRegistry;
++use dicom_rust::pixel::Metadata;
++
++/// One decoded slice in modality units, row by row.
++pub struct Slice {
++    pub rows: usize,
++    pub cols: usize,
++    pub data: Vec<i16>,
++}
++
++/// Decode the single frame of `path` (already parsed by dicom-rs as
++/// `obj`) with DICOM-Rust and apply its modality LUT.
++pub fn decode_slice(path: &Path, obj: &DefaultDicomObject) -> Result<Slice> {
++    let (bytes, meta) = match decode_frame(path) {
++        Ok(frame) => frame,
++        Err(e) => {
++            let uid = obj.meta().transfer_syntax().trim_end_matches(['\0', ' ']);
++            let registration = match uid {
++                "1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91" => jpeg2000::Registration::Core,
++                "1.2.840.10008.1.2.4.201"
++                | "1.2.840.10008.1.2.4.202"
++                | "1.2.840.10008.1.2.4.203" => jpeg2000::Registration::CoreHtj2k,
++                _ => return Err(e),
++            };
++            decode_jpeg2000_unsigned_as_signed(obj, uid, registration)
++                .with_context(|| format!("{e:#}"))?
++        }
++    };
++    let format = dicom_rust::pixel::sample_format(&meta, false);
++    // Masked to Bits Stored and sign-extended when Pixel Representation
++    // says so.
++    let stored: Vec<i32> =
++        dicom_rust::pixel::samples::stored_samples(&Ctx::background(), &bytes, &format, 0)
++            .map_err(|e| anyhow!("{e}"))?;
++    let (rows, cols) = (usize::from(meta.rows), usize::from(meta.columns));
++    if stored.len() < rows * cols {
++        bail!("pixel buffer smaller than Rows×Columns");
++    }
++    let (slope, intercept) = rescale(obj);
++    let data = stored[..rows * cols]
++        .iter()
++        .map(|&s| {
++            let v = (slope * f64::from(s) + intercept) as f32;
++            v.round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
++        })
++        .collect();
++    Ok(Slice { rows, cols, data })
++}
++
++/// The frame, little-endian, and the decoded image's metadata.
++fn decode_frame(path: &Path) -> Result<(Vec<u8>, Metadata)> {
++    let file = dicom_rust::object::open_file(path).map_err(|(_, e)| anyhow!("{e}"))?;
++    let reader = FrameReader::new(
++        &file,
++        FrameReaderOptions {
++            // The plain registry leaves JPEG XL out.
++            decoder: Some(DecoderRegistry::BuiltinWithJpegXl),
++            ..Default::default()
++        },
++    )
++    .map_err(|e| anyhow!("{e}"))?;
++    let header = reader.metadata();
++    if header.number_of_frames > 1 {
++        bail!("multi-frame image not supported as part of a series");
++    }
++    if header.samples_per_pixel != 1 {
++        bail!(
++            "{} samples per pixel: only one-sample images make a volume",
++            header.samples_per_pixel
++        );
++    }
++    reader.frame(0).map_err(|e| anyhow!("{e}"))
++}
++
++/// A JPEG 2000 frame whose codestream is unsigned while Pixel
++/// Representation is 1: the fragments dicom-rs read, decoded with the
++/// samples taken as signed.
++fn decode_jpeg2000_unsigned_as_signed(
++    obj: &DefaultDicomObject,
++    uid: &str,
++    registration: jpeg2000::Registration,
++) -> Result<(Vec<u8>, Metadata)> {
++    let us = |tag| -> Result<u16> {
++        obj.element(tag)
++            .ok()
++            .and_then(|e| e.to_int::<u16>().ok())
++            .with_context(|| format!("missing {tag}"))
++    };
++    let meta = jpeg2000::Metadata {
++        rows: us(tags::ROWS)?,
++        columns: us(tags::COLUMNS)?,
++        samples_per_pixel: us(tags::SAMPLES_PER_PIXEL)?,
++        bits_allocated: us(tags::BITS_ALLOCATED)?,
++        bits_stored: us(tags::BITS_STORED)?,
++        high_bit: us(tags::HIGH_BIT)?,
++        pixel_representation: us(tags::PIXEL_REPRESENTATION)?,
++        number_of_frames: 1,
++        photometric_interpretation: obj
++            .element(tags::PHOTOMETRIC_INTERPRETATION)
++            .ok()
++            .and_then(|e| e.to_str().ok())
++            .map(|s| s.trim().to_string())
++            .unwrap_or_default(),
++        ..jpeg2000::Metadata::default()
++    };
++    if meta.samples_per_pixel != 1 || meta.pixel_representation != 1 {
++        bail!("not a signed one-sample image");
++    }
++    let fragments = obj
++        .element(tags::PIXEL_DATA)
++        .ok()
++        .and_then(|e| e.value().fragments())
++        .context("no encapsulated pixel data")?;
++    // A single-frame image: its fragments, in order, are the codestream.
++    let frame: Vec<&[u8]> = fragments.iter().map(Vec::as_slice).collect();
++    let decoded = jpeg2000::decode_frames(
++        &frame,
++        &meta,
++        uid,
++        registration,
++        jpeg2000::CoreOptions {
++            signedness_mismatch: jpeg2000::SignednessPolicy::ReinterpretUnsignedAsSigned,
++            ..Default::default()
++        },
++    )
++    .map_err(|e| anyhow!("{e}"))?;
++    let bytes = decoded
++        .data
++        .into_iter()
++        .next()
++        .context("no frame decoded")?;
++    let meta = Metadata {
++        rows: meta.rows,
++        columns: meta.columns,
++        samples_per_pixel: meta.samples_per_pixel,
++        bits_allocated: meta.bits_allocated,
++        bits_stored: meta.bits_stored,
++        high_bit: meta.high_bit,
++        pixel_representation: meta.pixel_representation,
++        number_of_frames: 1,
++        photometric_interpretation: meta.photometric_interpretation,
++        ..Metadata::default()
++    };
++    Ok((bytes, meta))
++}
++
++/// Rescale Slope and Intercept, a missing or zero slope read as 1.
++fn rescale(obj: &DefaultDicomObject) -> (f64, f64) {
++    let ds = |tag| obj.element(tag).ok().and_then(|e| e.to_float64().ok());
++    let slope = ds(tags::RESCALE_SLOPE).filter(|s| *s != 0.0).unwrap_or(1.0);
++    (slope, ds(tags::RESCALE_INTERCEPT).unwrap_or(0.0))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::{Path, PathBuf};
++
++    use dicom_pixeldata::PixelDecoder;
++    use dicom_rust::codec::{jpeg, jpeg2000, jpeglossless, jpegls};
++    use dicom_rust::object::{writer, Tag};
++    use dicom_rust::pixel::transcode::{
++        transcode_file, transcode_path, DecoderRegistry, EncoderRegistry, FrameEncoder,
++        TranscodeOptions,
++    };
++
++    use crate::gen_test_data::{self, GenParams};
++    use crate::progress::Progress;
++
++    /// The synthetic study's CT slices, written once per test run.
++    fn ct_files(dir: &Path) -> Vec<PathBuf> {
++        let params = GenParams {
++            extras: false,
++            ..GenParams::default()
++        };
++        gen_test_data::generate(dir, &params, &Progress::default()).expect("generate");
++        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
++            .unwrap()
++            .map(|e| e.unwrap().path())
++            .filter(|p| {
++                crate::dicomfile::open_scan(p).is_ok_and(|o| {
++                    o.element(dicom_dictionary_std::tags::MODALITY)
++                        .ok()
++                        .and_then(|e| e.to_str().ok())
++                        .is_some_and(|m| m.trim() == "CT")
++                })
++            })
++            .collect();
++        files.sort();
++        assert!(files.len() > 10, "CT slices written: {}", files.len());
++        files
++    }
++
++    fn writing(encoder: FrameEncoder) -> TranscodeOptions {
++        let mut encoders = EncoderRegistry::new();
++        encoders.register_own(encoder).unwrap();
++        TranscodeOptions {
++            // The transcoder decodes what it wrote to check it.
++            decoder: Some(DecoderRegistry::BuiltinWithJpegXl),
++            encoders: Some(encoders),
++            ..TranscodeOptions::default()
++        }
++    }
++
++    fn j2k_lossless(uid: &str) -> FrameEncoder {
++        FrameEncoder::Jpeg2000(
++            jpeg2000::encoder::Encoder::new(&jpeg2000::encoder::Options {
++                transfer_syntax_uid: uid.to_string(),
++                color_transform: false,
++                levels: 5,
++                step_size: 0.0,
++                allow_lossy: false,
++            })
++            .unwrap(),
++        )
++    }
++
++    fn scratch(name: &str) -> PathBuf {
++        let dir =
++            std::env::temp_dir().join(format!("rds-extra-codecs-{}-{name}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        dir
++    }
++
++    /// A native slice decoded here equals the loader's dicom-rs path.
++    #[test]
++    fn native_slices_decode_as_dicom_rs_does() {
++        let dir = scratch("native");
++        let files = ct_files(&dir);
++        let study = crate::loader::load_files(&files, "test", &Progress::default()).unwrap();
++        let v = &study.volume;
++        let [nx, ny, nz] = v.dims;
++        assert_eq!(nz, files.len());
++        // The loader sorts along the normal; compare as multisets per
++        // slice by matching each file's pixels to one plane of the volume.
++        let planes: Vec<&[i16]> = v.data.chunks(nx * ny).collect();
++        for f in &files {
++            let obj = crate::dicomfile::open_full(f).unwrap();
++            let s = super::decode_slice(f, &obj).unwrap();
++            assert_eq!((s.cols, s.rows), (nx, ny));
++            assert!(planes.contains(&s.data.as_slice()), "{}", f.display());
++        }
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// The loader reads a series in every compressed syntax DICOM-Rust
++    /// encodes losslessly and gets the native series' volume back.
++    #[test]
++    fn compressed_series_load_to_the_native_volume() {
++        let dir = scratch("compressed");
++        let src = dir.join("native");
++        std::fs::create_dir_all(&src).unwrap();
++        let files = ct_files(&src);
++        let native = crate::loader::load_files(&files, "test", &Progress::default()).unwrap();
++        let jls = jpegls::Encoder::with_options(jpegls::EncoderOptions {
++            near: 0,
++            allow_lossy: false,
++            interleave: 0,
++        })
++        .unwrap();
++        for (name, uid, encoder) in [
++            (
++                "jpeg2000",
++                "1.2.840.10008.1.2.4.90",
++                j2k_lossless("1.2.840.10008.1.2.4.90"),
++            ),
++            (
++                "htj2k",
++                "1.2.840.10008.1.2.4.201",
++                j2k_lossless("1.2.840.10008.1.2.4.201"),
++            ),
++            (
++                "jpegls",
++                "1.2.840.10008.1.2.4.80",
++                FrameEncoder::JpegLs(jls),
++            ),
++            (
++                "jpeg-lossless",
++                "1.2.840.10008.1.2.4.70",
++                FrameEncoder::JpegLossless(jpeglossless::Encoder::sv1()),
++            ),
++            (
++                "jpegxl",
++                "1.2.840.10008.1.2.4.110",
++                FrameEncoder::JpegXlLossless,
++            ),
++            ("rle", "1.2.840.10008.1.2.5", FrameEncoder::Rle),
++        ] {
++            let options = writing(encoder);
++            let out = dir.join(name);
++            std::fs::create_dir_all(&out).unwrap();
++            let encoded: Vec<PathBuf> = files
++                .iter()
++                .map(|f| {
++                    let to = out.join(f.file_name().unwrap());
++                    transcode_path(f, &to, uid, &options)
++                        .unwrap_or_else(|e| panic!("{name}: transcode {}: {e}", f.display()));
++                    to
++                })
++                .collect();
++            // Which of these the dicom-rs build of this crate reads itself.
++            let by_dicom_rs = crate::dicomfile::open_full(&encoded[0])
++                .unwrap()
++                .decode_pixel_data()
++                .is_ok();
++            assert_eq!(
++                by_dicom_rs,
++                matches!(name, "rle" | "jpeg-lossless"),
++                "{name}"
++            );
++            let study = crate::loader::load_files(&encoded, "test", &Progress::default())
++                .unwrap_or_else(|e| panic!("{name}: load: {e:#}"));
++            let v = &study.volume;
++            assert_eq!(v.dims, native.volume.dims, "{name}");
++            assert_eq!(v.spacing, native.volume.spacing, "{name}");
++            assert!(v.data == native.volume.data, "{name}: voxels differ");
++            assert!(
++                !study.warnings.iter().any(|w| w.contains("slice skipped")),
++                "{name}: {:?}",
++                study.warnings
++            );
++        }
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// A 12-bit series in lossy JPEG (the extended process), which the
++    /// dicom-rs build of this crate does not decode, loads close to the
++    /// same series uncompressed.
++    #[test]
++    fn lossy_12_bit_jpeg_loads_close_to_the_uncompressed_series() {
++        const BITS_STORED: Tag = Tag::new(0x0028, 0x0101);
++        const HIGH_BIT: Tag = Tag::new(0x0028, 0x0102);
++        const PIXEL_REPRESENTATION: Tag = Tag::new(0x0028, 0x0103);
++        let dir = scratch("jpeg12");
++        let src = dir.join("native");
++        std::fs::create_dir_all(&src).unwrap();
++        let files = ct_files(&src);
++        // The stored values (HU + 1024) fit in 12 unsigned bits as they are.
++        let native = crate::loader::load_files(&files, "test", &Progress::default()).unwrap();
++        assert!(native.volume.min_value >= -1024 && native.volume.max_value <= 3071);
++        let (plain, lossy) = (dir.join("plain"), dir.join("lossy"));
++        std::fs::create_dir_all(&plain).unwrap();
++        std::fs::create_dir_all(&lossy).unwrap();
++        let options = TranscodeOptions {
++            allow_lossy: true,
++            ..writing(FrameEncoder::JpegExtended(
++                jpeg::ExtendedEncoder::new(95).unwrap(),
++            ))
++        };
++        let mut plain_files = Vec::new();
++        let mut lossy_files = Vec::new();
++        for f in &files {
++            let mut file = dicom_rust::object::open_file(f)
++                .map_err(|(_, e)| e)
++                .unwrap();
++            file.dataset.set_us(BITS_STORED, &[12]);
++            file.dataset.set_us(HIGH_BIT, &[11]);
++            file.dataset.set_us(PIXEL_REPRESENTATION, &[0]);
++            let name = f.file_name().unwrap();
++            plain_files.push(plain.join(name));
++            std::fs::write(plain.join(name), writer::write_file(&file).unwrap()).unwrap();
++            let (written, _) = transcode_file(&file, "1.2.840.10008.1.2.4.51", &options).unwrap();
++            lossy_files.push(lossy.join(name));
++            std::fs::write(lossy.join(name), writer::write_file(&written).unwrap()).unwrap();
++        }
++        let obj = crate::dicomfile::open_full(&lossy_files[0]).unwrap();
++        assert!(
++            obj.decode_pixel_data().is_err(),
++            "dicom-rs decodes 12-bit JPEG"
++        );
++        let reference = crate::loader::load_files(&plain_files, "test", &Progress::default())
++            .unwrap()
++            .volume;
++        assert!(reference.data == native.volume.data);
++        let study = crate::loader::load_files(&lossy_files, "test", &Progress::default()).unwrap();
++        assert!(!study.warnings.iter().any(|w| w.contains("slice skipped")));
++        assert_eq!(study.volume.dims, reference.dims);
++        let (mut max, mut sum) = (0i32, 0i64);
++        for (&a, &b) in study.volume.data.iter().zip(&reference.data) {
++            let d = (a as i32 - b as i32).abs();
++            max = max.max(d);
++            sum += d as i64;
++        }
++        let mean = sum as f64 / reference.data.len() as f64;
++        assert!(mean < 2.0 && max <= 64, "mean {mean} max {max}");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    /// A signed image whose JPEG 2000 codestream was written unsigned, as
++    /// encoders given the stored bits as they are write it, loads to the
++    /// native volume.
++    #[test]
++    fn unsigned_jpeg2000_of_a_signed_image_is_read_as_signed() {
++        const PIXEL_REPRESENTATION: Tag = Tag::new(0x0028, 0x0103);
++        let dir = scratch("mismatch");
++        let src = dir.join("native");
++        std::fs::create_dir_all(&src).unwrap();
++        let files = ct_files(&src);
++        let native = crate::loader::load_files(&files, "test", &Progress::default()).unwrap();
++        let out = dir.join("j2k");
++        std::fs::create_dir_all(&out).unwrap();
++        let uid = "1.2.840.10008.1.2.4.90";
++        let options = writing(j2k_lossless(uid));
++        let encoded: Vec<PathBuf> = files
++            .iter()
++            .map(|f| {
++                let mut file = dicom_rust::object::open_file(f)
++                    .map_err(|(_, e)| e)
++                    .unwrap();
++                file.dataset.set_us(PIXEL_REPRESENTATION, &[0]);
++                let (mut written, _) = transcode_file(&file, uid, &options).unwrap();
++                written.dataset.set_us(PIXEL_REPRESENTATION, &[1]);
++                let to = out.join(f.file_name().unwrap());
++                std::fs::write(&to, writer::write_file(&written).unwrap()).unwrap();
++                to
++            })
++            .collect();
++        // DICOM-Rust's file-level decoder refuses these frames.
++        assert!(super::decode_frame(&encoded[0]).is_err());
++        let study = crate::loader::load_files(&encoded, "test", &Progress::default()).unwrap();
++        assert!(study.volume.data == native.volume.data, "voxels differ");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++}
+diff --git a/crates/rds-domain/src/lib.rs b/crates/rds-domain/src/lib.rs
+index f1f8419..d7abc1c 100644
+--- a/crates/rds-domain/src/lib.rs
++++ b/crates/rds-domain/src/lib.rs
+@@ -25,6 +25,7 @@ pub mod dicomseg;
+ pub mod drr;
+ pub mod dvh;
+ pub mod export;
++pub mod extra_codecs;
+ pub mod extras;
+ pub mod fourd;
+ pub mod gen_test_data;
+diff --git a/crates/rds-domain/src/loader.rs b/crates/rds-domain/src/loader.rs
+index 6afd872..1d57712 100644
+--- a/crates/rds-domain/src/loader.rs
++++ b/crates/rds-domain/src/loader.rs
+@@ -1627,9 +1627,27 @@ pub fn load_series_volume(
+             let obj = crate::dicomfile::open_full(path)?;
+             let mut geom = SliceGeom::of(&obj, path)?;
+ 
+-            let decoded = obj
+-                .decode_pixel_data()
+-                .with_context(|| format!("decode pixel data of {}", path.display()))?;
++            let decoded = match obj.decode_pixel_data() {
++                Ok(decoded) => decoded,
++                Err(e) => {
++                    // A transfer syntax dicom-rs is built without (JPEG
++                    // 2000, JPEG-LS, 12-bit JPEG, JPEG XL).
++                    let s = crate::extra_codecs::decode_slice(path, &obj).with_context(|| {
++                        format!("decode pixel data of {} ({e})", path.display())
++                    })?;
++                    (geom.rows, geom.cols) = (s.rows, s.cols);
++                    let (min, max) = s
++                        .data
++                        .iter()
++                        .fold((i16::MAX, i16::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
++                    return Ok(SliceRec {
++                        geom,
++                        data: s.data,
++                        min,
++                        max,
++                    });
++                }
++            };
+             let rows = decoded.rows() as usize;
+             let cols = decoded.columns() as usize;
+             (geom.rows, geom.cols) = (rows, cols);
