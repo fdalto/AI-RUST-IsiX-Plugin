@@ -1,0 +1,1 @@
+ISIX_SDK_DIR = $(PROJECT_DIR)/../Dependencies/upstream/IsiXPluginTemplate/SDK

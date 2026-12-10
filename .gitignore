@@ -1,1 +1,9 @@
 /Dependencies/upstream/
+/build/
+/output/
+*.dcm
+*.safetensors
+*.pth
+.DS_Store
+xcuserdata/
+/Plugin/com.apple.DeveloperTools/

@@ -1,0 +1,233 @@
+--- a/crates/rds-domain/src/dicomseg.rs
++++ b/crates/rds-domain/src/dicomseg.rs
+@@ -575,29 +575,136 @@
+ /// Only the slices a segment actually occupies become frames, so the file
+ /// size follows the segmented anatomy rather than the image stack.
+ pub fn build(ser: &SegSeries, ctx: &SegWriteCtx) -> InMemDicomObject {
++    build_internal(ser, ctx, None)
++}
++
++/// Write the automatic segmentation directly from its original voxel labels.
++pub fn write_label_map(
++    ser: &SegSeries,
++    ctx: &SegWriteCtx,
++    labels: &[u8],
++    ids: &[u8],
++    path: &Path,
++) -> Result<()> {
++    use std::io::{BufWriter, Write};
++    use dicom_object::FileMetaTableBuilder;
++
++    let seg = build_internal(ser, ctx, Some((labels, ids)));
++    let file = seg.with_meta(
++        FileMetaTableBuilder::new()
++            .transfer_syntax("1.2.840.10008.1.2.1")
++            .media_storage_sop_class_uid(SOP_SEG),
++    )?;
++    let mut output = BufWriter::new(std::fs::File::create(path)?);
++    output.write_all(&[0; 128])?;
++    output.write_all(b"DICM")?;
++    file.meta().write(&mut output)?;
++    output.write_all(&explicit_dataset(file.into_inner())?)?;
++    output.flush()?;
++    Ok(())
++}
++
++// The IsiX SEG decoder expects defined Sequence and Item Value Lengths.
++// The upstream writer emits undefined lengths for SQ, so serialize each
++// sequence value with explicit item headers and use the library to write
++// its payload as OB. OB and SQ have the identical explicit-VR header size.
++fn explicit_dataset(object: InMemDicomObject) -> Result<Vec<u8>> {
++    use dicom_core::header::Header;
++    use dicom_transfer_syntax_registry::entries::EXPLICIT_VR_LITTLE_ENDIAN;
++    use std::collections::HashSet;
++
++    let mut output = InMemDicomObject::new_empty();
++    let mut sequences = HashSet::new();
++    for element in object {
++        if let Some(items) = element.items() {
++            let mut value = Vec::new();
++            for item in items {
++                let bytes = explicit_dataset(item.clone())?;
++                value.extend_from_slice(&[0xfe, 0xff, 0x00, 0xe0]);
++                value.extend_from_slice(&u32::try_from(bytes.len())?.to_le_bytes());
++                value.extend(bytes);
++            }
++            sequences.insert((element.tag().0, element.tag().1));
++            output.put(DataElement::new(
++                element.tag(), VR::OB, PrimitiveValue::U8(C::from_vec(value)),
++            ));
++        } else {
++            output.put(element);
++        }
++    }
++    let mut bytes = Vec::new();
++    output.write_dataset_with_ts(&mut bytes, &EXPLICIT_VR_LITTLE_ENDIAN.erased())?;
++    let mut offset = 0;
++    while offset < bytes.len() {
++        let header = bytes.get(offset..offset + 8).context("explicit VR header")?;
++        let tag = (u16::from_le_bytes([header[0], header[1]]), u16::from_le_bytes([header[2], header[3]]));
++        let vr = &header[4..6];
++        let (header_size, length) = match vr {
++            b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"SV" | b"UC" | b"UN" | b"UR" | b"UT" | b"UV" => {
++                let length = bytes.get(offset + 8..offset + 12).context("explicit VR length")?;
++                (12, u32::from_le_bytes(length.try_into()?) as usize)
++            }
++            _ => (8, u16::from_le_bytes([header[6], header[7]]) as usize),
++        };
++        if sequences.remove(&tag) {
++            anyhow::ensure!(vr == b"OB", "sequence placeholder");
++            bytes[offset + 4..offset + 6].copy_from_slice(b"SQ");
++        }
++        offset += header_size + length;
++    }
++    anyhow::ensure!(offset == bytes.len() && sequences.is_empty(), "explicit VR dataset lengths");
++    Ok(bytes)
++}
++
++fn build_internal(
++    ser: &SegSeries,
++    ctx: &SegWriteCtx,
++    label_map: Option<(&[u8], &[u8])>,
++) -> InMemDicomObject {
+     let [nx, ny, nz] = ser.grid.dims;
+     let plane = nx * ny;
+ 
+     // ---- which (segment, slice) pairs carry anything ---------------------
+     let mut frames: Vec<(usize, usize)> = Vec::new();
+-    for (si, seg) in ser.segs.iter().enumerate() {
+-        let (k0, k1) = match seg.bbox {
+-            Some((lo, hi)) => (lo[2], hi[2].min(nz.saturating_sub(1))),
+-            None => continue,
+-        };
+-        for k in k0..=k1 {
+-            let base = k * plane;
+-            if seg.mask[base..(base + plane).min(seg.mask.len())]
+-                .iter()
+-                .any(|v| *v != 0)
+-            {
+-                frames.push((si, k));
++    if let Some((labels, ids)) = label_map {
++        let mut occupied = vec![[false; 256]; nz];
++        for (slice, frame) in occupied.iter_mut().zip(labels.chunks_exact(plane)) {
++            for &label in frame {
++                slice[label as usize] = true;
+             }
+         }
++        // IsiX builds its spatial grid in the order it first sees each
++        // position. Interleave segments by slice to keep that grid monotonic.
++        for (k, slice) in occupied.iter().enumerate() {
++            for (si, &id) in ids.iter().enumerate() {
++                if slice[id as usize] {
++                    frames.push((si, k));
++                }
++            }
++        }
++    } else {
++        for (si, seg) in ser.segs.iter().enumerate() {
++            let (k0, k1) = match seg.bbox {
++                Some((lo, hi)) => (lo[2], hi[2].min(nz.saturating_sub(1))),
++                None => continue,
++            };
++            for k in k0..=k1 {
++                let base = k * plane;
++                if seg.mask[base..(base + plane).min(seg.mask.len())]
++                    .iter()
++                    .any(|v| *v != 0)
++                {
++                    frames.push((si, k));
++                }
++            }
++        }
+     }
+ 
+     let mut o = InMemDicomObject::new_empty();
+-    put_str(&mut o, tags::SPECIFIC_CHARACTER_SET, VR::CS, "ISO_IR 100");
++    put_str(
++        &mut o, tags::SPECIFIC_CHARACTER_SET, VR::CS,
++        if label_map.is_some() { "ISO_IR 192" } else { "ISO_IR 100" },
++    );
+     ctx.params.write_common(&mut o);
+     put_str(&mut o, tags::STUDY_INSTANCE_UID, VR::UI, ctx.study_uid);
+     put_str(&mut o, tags::MODALITY, VR::CS, "SEG");
+@@ -748,14 +855,18 @@
+                 &mut s,
+                 tags::SEGMENT_ALGORITHM_TYPE,
+                 VR::CS,
+-                "SEMIAUTOMATIC",
++                if label_map.is_some() { "AUTOMATIC" } else { "SEMIAUTOMATIC" },
+             );
+             put_str(
+                 &mut s,
+                 tags::SEGMENT_ALGORITHM_NAME,
+                 VR::LO,
+-                "rust-dicom-station",
++                if label_map.is_some() { "TotalSegmentator CT" } else { "rust-dicom-station" },
+             );
++            if label_map.is_some() {
++                put_str(&mut s, tags::TRACKING_ID, VR::UT, seg.name.clone());
++                put_str(&mut s, tags::TRACKING_UID, VR::UI, new_uid());
++            }
+             put_uss(
+                 &mut s,
+                 tags::RECOMMENDED_DISPLAY_CIE_LAB_VALUE,
+@@ -831,6 +942,20 @@
+             let mut id = InMemDicomObject::new_empty();
+             put_us(&mut id, tags::REFERENCED_SEGMENT_NUMBER, si as u16 + 1);
+             put_seq(&mut f, tags::SEGMENT_IDENTIFICATION_SEQUENCE, vec![id]);
++
++            if label_map.is_some() {
++                let mut source = InMemDicomObject::new_empty();
++                put_str(&mut source, tags::REFERENCED_SOP_CLASS_UID, VR::UI, SOP_CT);
++                put_str(&mut source, tags::REFERENCED_SOP_INSTANCE_UID, VR::UI, &ctx.image_sop_uids[k]);
++                put_str(&mut source, tags::SPATIAL_LOCATIONS_PRESERVED, VR::CS, "YES");
++                put_seq(&mut source, tags::PURPOSE_OF_REFERENCE_CODE_SEQUENCE,
++                        vec![code_item("121322", "DCM", "Source image for image processing operation")]);
++                let mut derivation = InMemDicomObject::new_empty();
++                put_seq(&mut derivation, tags::SOURCE_IMAGE_SEQUENCE, vec![source]);
++                put_seq(&mut derivation, tags::DERIVATION_CODE_SEQUENCE,
++                        vec![code_item("113076", "DCM", "Segmentation")]);
++                put_seq(&mut f, tags::DERIVATION_IMAGE_SEQUENCE, vec![derivation]);
++            }
+             f
+         })
+         .collect();
+@@ -843,7 +968,10 @@
+     // ---- pixel data: one continuous bit stream over all frames ------------
+     let total_bits = frames.len() * plane;
+     let mut bytes = vec![0u8; total_bits.div_ceil(8)];
+-    let set = |src: &[u8], i: usize| src.get(i).copied().unwrap_or(0) != 0;
++    let set = |si: usize, i: usize| match label_map {
++        Some((labels, ids)) => labels[i] == ids[si],
++        None => ser.segs[si].mask.get(i).copied().unwrap_or(0) != 0,
++    };
+     if plane > 0 && plane.is_multiple_of(8) {
+         // Every frame starts on a byte boundary (a 512 x 512 plane always
+         // does), so the frames own disjoint bytes and are packed in
+@@ -853,12 +981,11 @@
+             .par_chunks_mut(per_frame)
+             .zip(frames.par_iter())
+             .for_each(|(dst, &(si, k))| {
+-                let src = &ser.segs[si].mask;
+                 let base = k * plane;
+                 for (bi, byte) in dst.iter_mut().enumerate() {
+                     let mut b = 0u8;
+                     for bit in 0..8 {
+-                        if set(src, base + bi * 8 + bit) {
++                        if set(si, base + bi * 8 + bit) {
+                             b |= 1 << bit;
+                         }
+                     }
+@@ -867,11 +994,10 @@
+             });
+     } else {
+         for (fi, &(si, k)) in frames.iter().enumerate() {
+-            let src = &ser.segs[si].mask;
+             let base = k * plane;
+             let bit0 = fi * plane;
+             for idx in 0..plane {
+-                if set(src, base + idx) {
++                if set(si, base + idx) {
+                     let bit = bit0 + idx;
+                     bytes[bit >> 3] |= 1 << (bit & 7);
+                 }
