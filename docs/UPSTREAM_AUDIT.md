@@ -150,3 +150,9 @@ O benchmark automático do RDS usa a TC pública de 133 cortes, kernels já auto
 O Lungmask de lobos tem um ensaio separado de 7,4 min em CPU com dois núcleos limitados na TC de 133 cortes. Os resultados de SegVol, MedSAM2 e VISTA em modo de pontos medem janela ou interação. Tempos de aplicações e hardwares diferentes não devem ser convertidos em previsão de exame completo.
 
 Fontes: [catálogo e benchmarks automáticos](https://github.com/alexprotom/rust-dicom-station/blob/main/docs/auto-segmentation.md), [modos interativos](https://github.com/alexprotom/rust-dicom-station/blob/main/docs/interactive-segmentation.md), [MedSAM2](https://github.com/alexprotom/rust-dicom-station/blob/main/docs/medsam2.md), [SegVol](https://github.com/alexprotom/rust-dicom-station/blob/main/docs/segvol.md) e [TotalSynth](https://github.com/alexprotom/rust-dicom-station/blob/main/docs/synthetic-ct.md).
+
+## DICOM-Rust em 10 de dezembro de 2026
+
+- O motor passa a depender de `dicom-rust` 0.1.0, tag `v0.1.0` (commit `366b461`) de [ThalesMMS/DICOM-Rust](https://github.com/ThalesMMS/DICOM-Rust), com `default-features = false` e a feature `codecs`. A crate não está no crates.io; o `Cargo.lock` do patch fixa a origem Git e o commit. Acrescenta três entradas ao lock: `dicom-rust`, `md-5` 0.10.6 e `fs4` 0.13.1.
+- A licença é Apache 2.0, em Rust puro, sem bibliotecas C. O texto da licença e os avisos de terceiros exigidos estão em `Engine/LICENSE.dicom-rust` e `Engine/NOTICES.dicom-rust`, copiados da tag.
+- O dicom-pixeldata do RDS é compilado só com `native` e `rayon`, que decodificam JPEG de 8 bits, JPEG lossless e RLE. O DICOM-Rust entra apenas quando o dicom-rs recusa o corte.

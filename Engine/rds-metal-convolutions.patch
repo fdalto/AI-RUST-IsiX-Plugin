@@ -1,0 +1,383 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 21b6342..31e96c7 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2151,6 +2151,7 @@ dependencies = [
+  "cfg_aliases",
+  "cubecl-common",
+  "cubecl-core",
++ "cubecl-cpp",
+  "cubecl-ir",
+  "cubecl-runtime",
+  "derive-new",
+diff --git a/crates/rds-engines/Cargo.toml b/crates/rds-engines/Cargo.toml
+index 3562f27..51e0098 100644
+--- a/crates/rds-engines/Cargo.toml
++++ b/crates/rds-engines/Cargo.toml
+@@ -60,4 +60,7 @@ default = ["gpu"]
+ # `burn/cubecl` names cubecl's stream ids, to give back the GPU memory a
+ # finished thread held (nn/device.rs, `memory`); cubecl is already under
+ # the wgpu backend, so nothing more is compiled.
+-gpu = ["burn/wgpu", "burn/fusion", "burn/autotune", "burn/cubecl", "dep:wgpu"]
++# `burn/metal`: on Apple GPUs the kernels are compiled from the Metal Shading
++# Language, which has the matrix instructions burn's implicit-GEMM
++# convolutions need (autoseg/gpu.rs); elsewhere wgpu still compiles WGSL.
++gpu = ["burn/wgpu", "burn/metal", "burn/fusion", "burn/autotune", "burn/cubecl", "dep:wgpu"]
+diff --git a/crates/rds-engines/src/autoseg/gpu.rs b/crates/rds-engines/src/autoseg/gpu.rs
+index 435d672..777a888 100644
+--- a/crates/rds-engines/src/autoseg/gpu.rs
++++ b/crates/rds-engines/src/autoseg/gpu.rs
+@@ -19,6 +19,25 @@
+ //! voxel, at 3 and 1.5 mm); `RDS_GPU_CONV=direct` brings burn's kernels
+ //! back, for comparing. The head (1×1×1) stays burn's.
+ //!
++//! On Apple GPUs the kernels are compiled from the Metal Shading Language
++//! (burn's `metal` feature), which has simdgroup matrix instructions, so
++//! burn's implicit-GEMM convolutions run there: no im2col copy, and three
++//! to ten times faster than its direct kernel for the 3×3×3 convolutions
++//! with 64 output channels or more ([`ConvPath::Implicit`], the default on
++//! Apple platforms). They do not launch for fewer than 64 output channels,
++//! so the 32-channel blocks of the full-resolution stage get zero filters
++//! up to 64 ([`ConvW::Padded`]): twice the products, at the matrix
++//! instructions' speed, still twice as fast as the direct kernel. The
++//! transposed convolutions stay [`conv_transpose_gemm`]. On two public CTs
++//! (an abdomen of 361 slices, a pelvis of 355) the labels are those of the
++//! im2col path, voxel for voxel, at 3 and 1.5 mm.
++//!
++//! `RDS_GPU_HALF=1` runs the network in half precision: weights and
++//! activations in f16 (the matrix instructions accumulate in f32), the
++//! InstanceNorm statistics in f32, the logits read back as f32. About a
++//! third faster at 1.5 mm on an M4 Pro, with labels that move at the
++//! boundaries (mean Dice 0.9997 against f32 on the abdominal CT); opt-in.
++//!
+ //! Both encoders of `net.rs` are mirrored here: the plain conv stages, and
+ //! the residual stages whose strided skip path is an average pool (done as a
+ //! depthwise conv3d with a constant kernel, which is what an average pool
+@@ -40,7 +59,7 @@ use burn::backend::Wgpu;
+ use burn::tensor::activation::leaky_relu;
+ use burn::tensor::module::{conv3d, conv_transpose3d};
+ use burn::tensor::ops::{ConvOptions, ConvTransposeOptions};
+-use burn::tensor::{Tensor, TensorData};
++use burn::tensor::{FloatDType, Tensor, TensorData};
+ 
+ use super::net::{ConvBlock, Skip, Stage, UNet};
+ use crate::nn::device::{guarded, GpuContext};
+@@ -50,12 +69,22 @@ type B = Wgpu;
+ /// A convolution's weights, in the one form its convolution reads.
+ enum ConvW {
+     /// `[cout, cin, kd, kh, kw]`, for burn's own kernel (a 1×1×1 kernel,
+-    /// or every convolution under `RDS_GPU_CONV=direct`).
++    /// the convolutions of [`ConvPath::Implicit`], or every convolution
++    /// under [`ConvPath::Direct`]).
+     Direct(Tensor<B, 5>),
+     /// `[cin * taps, cout]`, for [`conv3d_gemm`].
+     Gemm(Tensor<B, 2>),
++    /// `[PADDED_COUT, cin, kd, kh, kw]` and its bias, the filters past the
++    /// block's `cout` zero, for burn's kernel under [`ConvPath::Implicit`];
++    /// the block's channels are the first `cout` of the result.
++    Padded(Tensor<B, 5>, Tensor<B, 1>, usize),
+ }
+ 
++/// The fewest output channels burn's matrix-instruction convolutions take
++/// on Metal; with fewer they fail their autotune and its direct kernel
++/// runs instead.
++const PADDED_COUT: usize = 64;
++
+ struct GBlock {
+     w: ConvW,
+     b: Tensor<B, 1>,
+@@ -120,12 +149,33 @@ pub struct GpuNet {
+     classes: usize,
+ }
+ 
++/// Whether the network runs in half precision (`RDS_GPU_HALF=1`).
++fn half() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("RDS_GPU_HALF").is_ok_and(|v| v == "1"))
++}
++
++/// A tensor made as f32, in the network's precision.
++fn on_device<const D: usize>(t: Tensor<B, D>) -> Tensor<B, D> {
++    if half() {
++        t.cast(FloatDType::F16)
++    } else {
++        t
++    }
++}
++
+ fn upload5(device: &WgpuDevice, data: &[f32], shape: [usize; 5]) -> Tensor<B, 5> {
+-    Tensor::from_data(TensorData::new(data.to_vec(), shape), device)
++    on_device(Tensor::from_data(
++        TensorData::new(data.to_vec(), shape),
++        device,
++    ))
+ }
+ 
+ fn upload1(device: &WgpuDevice, data: &[f32]) -> Tensor<B, 1> {
+-    Tensor::from_data(TensorData::new(data.to_vec(), [data.len()]), device)
++    on_device(Tensor::from_data(
++        TensorData::new(data.to_vec(), [data.len()]),
++        device,
++    ))
+ }
+ 
+ /// The constant depthwise kernel that averages a `k` window per channel.
+@@ -138,8 +188,24 @@ fn pool_kernel(device: &WgpuDevice, channels: usize, k: [usize; 3]) -> Tensor<B,
+ impl GpuNet {
+     pub fn new(ctx: &GpuContext, unet: &UNet) -> Result<GpuNet> {
+         let d = ctx.device();
++        let path = conv_path();
+         let up_block = |blk: &ConvBlock| -> GBlock {
+-            let w = if gemm_conv() && blk.kernel != [1, 1, 1] {
++            let wide = blk.kernel != [1, 1, 1];
++            let w = if path == ConvPath::Implicit && wide && blk.cout < PADDED_COUT && blk.cin > 1 {
++                // The stem (one input channel) is cheap in the direct
++                // kernel and stays there.
++                let per = blk.w.len() / blk.cout;
++                let mut w = blk.w.clone();
++                w.resize(PADDED_COUT * per, 0.0);
++                let mut b = blk.b.clone();
++                b.resize(PADDED_COUT, 0.0);
++                let [k0, k1, k2] = blk.kernel;
++                ConvW::Padded(
++                    upload5(d, &w, [PADDED_COUT, blk.cin, k0, k1, k2]),
++                    upload1(d, &b),
++                    blk.cout,
++                )
++            } else if path == ConvPath::Gemm && wide {
+                 // [cout, k] → [k, cout] on the host, once.
+                 let k = blk.w.len() / blk.cout;
+                 let mut t = vec![0f32; blk.w.len()];
+@@ -148,7 +214,10 @@ impl GpuNet {
+                         t[i * blk.cout + co] = blk.w[co * k + i];
+                     }
+                 }
+-                ConvW::Gemm(Tensor::from_data(TensorData::new(t, [k, blk.cout]), d))
++                ConvW::Gemm(on_device(Tensor::from_data(
++                    TensorData::new(t, [k, blk.cout]),
++                    d,
++                )))
+             } else {
+                 ConvW::Direct(upload5(
+                     d,
+@@ -221,10 +290,10 @@ impl GpuNet {
+             .map(|t| GTransp {
+                 w: if gemm_conv() {
+                     // `[cin, cout, s0, s1, s2]` is `[cin, cout * taps]` as it is.
+-                    ConvW::Gemm(Tensor::from_data(
++                    ConvW::Gemm(on_device(Tensor::from_data(
+                         TensorData::new(t.w.clone(), [t.cin, t.w.len() / t.cin]),
+                         d,
+-                    ))
++                    )))
+                 } else {
+                     ConvW::Direct(upload5(
+                         d,
+@@ -290,10 +359,10 @@ impl GpuNet {
+         let t_features = std::time::Instant::now();
+         let mut sink_ns = 0u64;
+         let features = guarded(|| -> Result<Tensor<B, 5>> {
+-            let x = Tensor::<B, 5>::from_data(
++            let x = on_device(Tensor::<B, 5>::from_data(
+                 TensorData::new(patch.to_vec(), [1, channels, p[0], p[1], p[2]]),
+                 &self.device,
+-            );
++            ));
+             let mut skips: Vec<Tensor<B, 5>> = Vec::with_capacity(self.enc.len());
+             let mut h = match &self.stem {
+                 Some(stem) => run_block(stem, x),
+@@ -324,6 +393,7 @@ impl GpuNet {
+                         Some(tc.b.clone()),
+                         ConvTransposeOptions::new(tc.stride, [0, 0, 0], [0, 0, 0], [1, 1, 1], 1),
+                     ),
++                    ConvW::Padded(..) => unreachable!("transposed convolutions are not padded"),
+                 };
+                 let skip = skips.pop().unwrap();
+                 cur = Tensor::cat(vec![cur, skip], 1);
+@@ -357,6 +427,7 @@ impl GpuNet {
+                 // `into_vec` keeps the read-back bytes as the vector where
+                 // their alignment allows; `to_vec` always copied them.
+                 logits
++                    .cast(FloatDType::F32)
+                     .into_data()
+                     .into_vec::<f32>()
+                     .map_err(|e| anyhow!("GPU readback failed: {e:?}"))
+@@ -382,30 +453,77 @@ impl GpuNet {
+ fn conv_norm(blk: &GBlock, x: Tensor<B, 5>) -> Tensor<B, 5> {
+     let y = match &blk.w {
+         ConvW::Gemm(wt) => conv3d_gemm(x, wt, &blk.b, blk.kernel, blk.stride),
+-        ConvW::Direct(w) => {
+-            let pad = [blk.kernel[0] / 2, blk.kernel[1] / 2, blk.kernel[2] / 2];
+-            conv3d(
+-                x,
+-                w.clone(),
+-                Some(blk.b.clone()),
+-                ConvOptions::new(blk.stride, pad, [1, 1, 1], 1),
+-            )
++        ConvW::Direct(w) => conv3d_burn(x, w, &blk.b, blk.kernel, blk.stride),
++        ConvW::Padded(w, b, cout) => {
++            let y = conv3d_burn(x, w, b, blk.kernel, blk.stride);
++            let [_, _, d, h, wd] = y.dims();
++            y.slice([0..1, 0..*cout, 0..d, 0..h, 0..wd])
+         }
+     };
+     instance_norm(y, &blk.gamma, &blk.beta)
+ }
+ 
+-/// Whether the convolutions and transposed convolutions go through
+-/// [`conv3d_gemm`] and [`conv_transpose_gemm`] (the default) rather than
+-/// burn's own kernels, which `RDS_GPU_CONV=direct` asks for: on the WGSL
++/// burn's convolution with `kernel / 2` padding. burn pads inside its
++/// kernels; a padded copy of the input made beforehand would be, at the
++/// full-resolution stage at 1.5 mm, a buffer over the 512 MiB above which
++/// cubecl's pool reserves a page of the device's largest buffer size
++/// (about 4 GiB on Apple GPUs).
++fn conv3d_burn(
++    x: Tensor<B, 5>,
++    w: &Tensor<B, 5>,
++    b: &Tensor<B, 1>,
++    kernel: [usize; 3],
++    stride: [usize; 3],
++) -> Tensor<B, 5> {
++    let pad = [kernel[0] / 2, kernel[1] / 2, kernel[2] / 2];
++    conv3d(
++        x,
++        w.clone(),
++        Some(b.clone()),
++        ConvOptions::new(stride, pad, [1, 1, 1], 1),
++    )
++}
++
++/// How the convolutions wider than a voxel run (`RDS_GPU_CONV` = `gemm`,
++/// `implicit` or `direct`; otherwise the platform's default).
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum ConvPath {
++    /// im2col and a matmul ([`conv3d_gemm`]), the transposed convolutions
++    /// [`conv_transpose_gemm`]. The default where the kernels are compiled
++    /// from WGSL, which has no matrix instructions.
++    Gemm,
++    /// burn's convolutions, which autotune to its implicit-GEMM kernels
++    /// with matrix instructions, the blocks under [`PADDED_COUT`] output
++    /// channels padded up to it; the transposed convolutions
++    /// [`conv_transpose_gemm`]. The default on Apple platforms, where
++    /// burn's `metal` feature compiles the kernels from MSL.
++    Implicit,
++    /// burn's kernels for every convolution, transposed ones included.
++    Direct,
++}
++
++fn conv_path() -> ConvPath {
++    static PATH: std::sync::OnceLock<ConvPath> = std::sync::OnceLock::new();
++    *PATH.get_or_init(|| match std::env::var("RDS_GPU_CONV").as_deref() {
++        Ok("gemm") => ConvPath::Gemm,
++        Ok("implicit") => ConvPath::Implicit,
++        Ok("direct") => ConvPath::Direct,
++        _ if cfg!(target_vendor = "apple") => ConvPath::Implicit,
++        _ => ConvPath::Gemm,
++    })
++}
++
++/// Whether the transposed convolutions go through [`conv_transpose_gemm`]
++/// (and, under [`ConvPath::Gemm`], the convolutions through
++/// [`conv3d_gemm`]) rather than burn's own kernels, which
++/// `RDS_GPU_CONV=direct` asks for: on the WGSL
+ /// compiler burn has only its direct convolution (the implicit-GEMM kernels
+ /// need cooperative-matrix instructions WGSL does not have), and that runs
+ /// at under a tenth of what the matmul does on the same card. Both sum the
+ /// same products in another order, so the logits differ in the last bits;
+ /// kept for comparing the two.
+ pub fn gemm_conv() -> bool {
+-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var("RDS_GPU_CONV").map_or(true, |v| v != "direct"))
++    conv_path() != ConvPath::Direct
+ }
+ 
+ /// Floats of im2col one chunk of output slices builds at most (256 MB;
+@@ -431,7 +549,6 @@ fn conv3d_gemm(
+     kernel: [usize; 3],
+     stride: [usize; 3],
+ ) -> Tensor<B, 5> {
+-    use burn::tensor::ops::PadMode;
+     use burn::tensor::Slice;
+     let [_, cin, d, h, w] = x.dims();
+     let [k, cout] = wt.dims();
+@@ -439,10 +556,7 @@ fn conv3d_gemm(
+     let out_len = |len: usize, a: usize| (len + 2 * p[a] - kernel[a]) / stride[a] + 1;
+     let (od, oh, ow) = (out_len(d, 0), out_len(h, 1), out_len(w, 2));
+     let bias: Tensor<B, 2> = b.clone().reshape([1, cout]);
+-    let xp: Tensor<B, 4> = x.reshape([cin, d, h, w]).pad(
+-        [(p[0], p[0]), (p[1], p[1]), (p[2], p[2])],
+-        PadMode::Constant(0.0),
+-    );
++    let xp = pad_zeros(x.reshape([cin, d, h, w]), p);
+     let plane = oh * ow;
+     let cz = (GEMM_COL_FLOATS / (k * plane).max(1)).clamp(1, od);
+     // `n` positions from `start`, `step` apart.
+@@ -503,8 +617,39 @@ fn conv_transpose_gemm(x: Tensor<B, 5>, t: &GTransp, wm: &Tensor<B, 2>) -> Tenso
+     y + t.b.clone().reshape([1, cout, 1, 1, 1])
+ }
+ 
++/// `x` `[c, d, h, w]` with `p[a]` zeros on both sides of each spatial
++/// axis, in `x`'s own precision (burn's `pad` fills an f32 buffer, which
++/// an f16 tensor cannot be written into).
++fn pad_zeros(x: Tensor<B, 4>, p: [usize; 3]) -> Tensor<B, 4> {
++    let mut x = x;
++    for (axis, &n) in p.iter().enumerate() {
++        if n == 0 {
++            continue;
++        }
++        let mut shape = x.dims();
++        shape[axis + 1] = n;
++        let zeros = on_device(Tensor::<B, 4>::zeros(shape, &x.device()));
++        x = Tensor::cat(vec![zeros.clone(), x, zeros], axis + 1);
++    }
++    x
++}
++
+ /// InstanceNorm3d (biased variance, eps 1e-5) with affine weights.
+ fn instance_norm(y: Tensor<B, 5>, gamma: &Tensor<B, 5>, beta: &Tensor<B, 5>) -> Tensor<B, 5> {
++    if half() {
++        // The statistics in f32 (a squared activation overflows f16),
++        // applied as one scale and one shift per channel.
++        let y32 = y.clone().cast(FloatDType::F32);
++        let mean = y32.clone().mean_dim(2).mean_dim(3).mean_dim(4);
++        let var = (y32 - mean.clone())
++            .powf_scalar(2.0)
++            .mean_dim(2)
++            .mean_dim(3)
++            .mean_dim(4);
++        let scale = gamma.clone().cast(FloatDType::F32) / (var + 1e-5).sqrt();
++        let shift = beta.clone().cast(FloatDType::F32) - mean * scale.clone();
++        return y * scale.cast(FloatDType::F16) + shift.cast(FloatDType::F16);
++    }
+     let mean = y.clone().mean_dim(2).mean_dim(3).mean_dim(4);
+     let centered = y - mean;
+     let var = centered
+diff --git a/docs/auto-segmentation.md b/docs/auto-segmentation.md
+index 98edc23..9996b40 100644
+--- a/docs/auto-segmentation.md
++++ b/docs/auto-segmentation.md
+@@ -413,7 +413,22 @@ and under *Auto* the run goes on on the CPU), and
+ every transposed convolution as one matmul and a permutation
+ (`autoseg/gpu.rs`). The products are the direct kernel's, summed in another
+ order; the bundled CT's labels are unchanged voxel for voxel at 3 and 1.5 mm.
+-`RDS_GPU_CONV=direct` brings burn's kernels back, for comparing. The first
++On Apple GPUs the kernels are compiled from the Metal Shading Language
++instead (burn's `metal` feature), which has the simdgroup matrix
++instructions burn's implicit-GEMM convolutions use: there the 3 × 3 × 3
++convolutions go to burn's `conv3d`, three to ten times faster than its
++direct kernel with 64 output channels or more, and the 32-channel blocks of
++the full-resolution stage get zero filters up to 64, which those kernels
++need to launch; the transposed convolutions stay the matmul above. On an
++M4 Pro that halves the network time at 1.5 mm (30 to 16 s for 20 windows)
++and lowers the peak footprint from 10 to 6.3 GiB; on two public CTs (an
++abdomen of 361 slices, a pelvis of 355) the labels are unchanged voxel for
++voxel at 3 and 1.5 mm. `RDS_GPU_CONV` picks the path by hand (`gemm`, `implicit`, or
++`direct` for burn's kernels everywhere, for comparing), and
++`RDS_GPU_HALF=1` runs the networks in half precision (InstanceNorm
++statistics and the logits in f32): a third faster again at 1.5 mm, with
++labels that move at the boundaries (mean Dice 0.9997 against f32), so it
++is off by default. The first
+ run of a model on a new GPU, or at a new patch size, autotunes its kernels
+ (10 to 15 s more); the choice is cached in the user's cache folder (`cubecl/autotune`
+ there: `%LOCALAPPDATA%\cubecl` on Windows; `target/autotune` when run

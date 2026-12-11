@@ -12,7 +12,7 @@ use rust_dicom_station::{
     dicomseg::{self, SegSeries, SegWriteCtx},
     geometry::Vec3,
     loader::{self, f64s_of, str_of},
-    nn::device::DevicePref,
+    nn::device::{keep_autotune_in, DevicePref},
     progress::Progress,
     segmentation::Segmentation,
     volume::Volume,
@@ -79,6 +79,12 @@ impl CatalogEntry {
     }
 }
 
+// Half precision changes the nnU-Net networks only; the other engines run in
+// f32 whatever the device asks.
+fn runs_in_half(model: &AutoModel) -> bool {
+    matches!(model, AutoModel::Nn(_))
+}
+
 fn catalog_entry(key: &str) -> Result<&'static CatalogEntry> {
     CATALOG.iter().find(|entry| entry.key == key).context("unsupported model")
 }
@@ -93,7 +99,7 @@ fn catalog(root: &Path) -> Result<Value> {
         Ok(json!({
             "key": entry.key, "title": entry.title, "group": entry.group,
             "profiles": entry.profiles, "downloadBytes": model.download_needed(None, root),
-            "classes": classes,
+            "classes": classes, "halfPrecision": runs_in_half(&model),
         }))
     }).collect::<Result<Vec<_>>>()?;
     Ok(json!({ "contract": CONTRACT, "models": models }))
@@ -175,15 +181,96 @@ fn run(args: &[String]) -> Result<()> {
             write_manifest(Path::new(directory), Path::new(manifest))
         }
         [command, root, device, manifest, output] if command == "segment" => {
-            let device = match device.as_str() {
-                "cpu" => DevicePref::Cpu,
-                "gpu" => DevicePref::Gpu,
-                _ => bail!("device"),
-            };
+            let device = device_pref(device)?;
+            keep_autotune(Path::new(root));
             segment(Path::new(root), device, Path::new(manifest), Path::new(output))
+        }
+        [command, root, device, rest @ ..] if command == "warmup" && rest.len() <= 1 => {
+            let device = device_pref(device)?;
+            keep_autotune(Path::new(root));
+            warmup(Path::new(root), device, rest.first().map(String::as_str).unwrap_or(MODEL))
         }
         _ => bail!("usage"),
     }
+}
+
+// `gpu-half` runs the nnU-Net networks in f16 (the RDS's `RDS_GPU_HALF`, read
+// once, when the first network is put on the GPU). The argument decides it,
+// not the caller's environment. Called before any thread is started.
+fn device_pref(device: &str) -> Result<DevicePref> {
+    let (device, half) = match device {
+        "cpu" => (DevicePref::Cpu, false),
+        "gpu" => (DevicePref::Gpu, false),
+        "gpu-half" => (DevicePref::Gpu, true),
+        _ => bail!("device"),
+    };
+    if half { std::env::set_var("RDS_GPU_HALF", "1") } else { std::env::remove_var("RDS_GPU_HALF") }
+    Ok(device)
+}
+
+// The precision the network ran in, for the result.
+fn precision(model: &AutoModel, device: &str) -> &'static str {
+    let half = std::env::var("RDS_GPU_HALF").is_ok_and(|value| value == "1");
+    if half && runs_in_half(model) && device.starts_with("GPU") { "f16" } else { "f32" }
+}
+
+// The GPU kernels are chosen by measuring candidates on the first use of each
+// shape. The results stay beside the weights, where `warmup` fills them once,
+// instead of the system cache folder, which macOS may empty.
+fn keep_autotune(root: &Path) {
+    let cache = root.join("cubecl-autotune");
+    if fs::create_dir_all(&cache).is_ok() {
+        keep_autotune_in(&cache);
+    }
+}
+
+// Runs a model once on a synthetic CT so that the kernel measurements happen
+// here, right after the weights are installed, and not in the first
+// segmentation of an exam. The networks always see their own patch shape, so
+// one window of each sub-model meets every shape a real series will.
+fn warmup(root: &Path, device: DevicePref, key: &str) -> Result<()> {
+    let start = Instant::now();
+    let model = catalog_entry(key)?.model()?;
+    if std::env::var_os("RDS_GPU_HALF").is_some() && !runs_in_half(&model) {
+        // Nothing to measure: this model has no f16 kernels.
+        println!("{}", json!({ "contract": CONTRACT, "model": key, "precision": "f32", "seconds": 0.0 }));
+        return Ok(());
+    }
+    if model.download_needed(None, root) != 0 { return Err(Failure("weights").into()); }
+    let volume = warmup_volume();
+    let options = RunOptions { device, parts: None };
+    let result = model.run(&volume, &options, root, &Progress::default()).map_err(|_| Failure("inference"))?;
+    println!("{}", json!({
+        "contract": CONTRACT, "model": key, "backend": result.device,
+        "precision": precision(&model, &result.device), "seconds": start.elapsed().as_secs_f64()
+    }));
+    Ok(())
+}
+
+// A 192 mm cube at 1.5 mm: air around a water ellipsoid with a bone column.
+fn warmup_volume() -> Volume {
+    let n = 128;
+    let mut volume = Volume::empty();
+    volume.dims = [n, n, n];
+    volume.spacing = [1.5; 3];
+    volume.row_dir = Vec3::new(1.0, 0.0, 0.0);
+    volume.col_dir = Vec3::new(0.0, 1.0, 0.0);
+    volume.normal = Vec3::new(0.0, 0.0, 1.0);
+    volume.frame_of_reference_uid = "2.25.1".into();
+    let c = (n as f64 - 1.0) / 2.0;
+    volume.data = (0..n * n * n).map(|index| {
+        let (i, j, k) = (index % n, index / n % n, index / (n * n));
+        let (x, y, z) = ((i as f64 - c) / c, (j as f64 - c) / c, (k as f64 - c) / c);
+        if x * x + (y * 1.4).powi(2) > 0.81 || z.abs() > 0.95 {
+            -1000
+        } else if x * x + (y - 0.4).powi(2) < 0.01 {
+            700
+        } else {
+            40
+        }
+    }).collect();
+    (volume.min_value, volume.max_value) = (-1000, 700);
+    volume
 }
 
 // Local smoke test entry point for a directory containing only one CT series.
@@ -287,7 +374,9 @@ fn segment(root: &Path, device: DevicePref, manifest: &Path, output: &Path) -> R
     let study = loader::load_files(&paths, "IsiX", &progress).map_err(|_| Failure("series"))?;
     let volume = &study.volume;
     let series = study.series.get(study.active_series).ok_or(Failure("series"))?;
-    if series.uid != series_uid || series.study_uid != study_uid {
+    // A slice the reader could not decode is left out of the volume; the
+    // series is then incomplete, not misplaced.
+    if series.uid != series_uid || series.study_uid != study_uid || volume.dims[2] != slices.len() {
         return Err(Failure("series").into());
     }
     let uids = ordered_uids(volume, slices).map_err(|_| Failure("geometry"))?;
@@ -336,7 +425,7 @@ fn segment(root: &Path, device: DevicePref, manifest: &Path, output: &Path) -> R
     let metadata = json!({
         "contract": CONTRACT, "study": study_uid, "series": series_uid,
         "segSeries": seg.series_instance_uid, "model": model.key(), "profile": profile,
-        "submodels": submodels, "backend": result.device,
+        "submodels": submodels, "backend": result.device, "precision": precision(&model, &result.device),
         "loadSeconds": load_seconds, "inferenceSeconds": result.elapsed_secs,
         "exportSeconds": export.elapsed().as_secs_f64(),
         "preview": preview, "previewSeries": preview_series, "previewDescription": review_description, "dimensions": volume.dims, "orderedSOPs": uids,
@@ -577,6 +666,7 @@ mod tests {
             assert_eq!(model.modality(), Modality::Ct);
             assert!(matches!(model.licence(), Licence::Apache2 | Licence::NvidiaOpenModel));
             assert!((1..=255).contains(&model.classes().len()));
+            assert_eq!(runs_in_half(&model), !matches!(model, AutoModel::SegRes(_) | AutoModel::Vista(_) | AutoModel::Lungmask(_)));
             if entry.profiles {
                 for profile in ["head", "abdomen", "thorax", "spine"] {
                     let labels = profile_labels(&model, profile).unwrap();
