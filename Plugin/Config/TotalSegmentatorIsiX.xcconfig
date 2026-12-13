@@ -7,8 +7,8 @@
 // script refuses to replace a bundle that has another one.
 PRODUCT_NAME = TotalSegmentatorIsiX
 PRODUCT_BUNDLE_IDENTIFIER = br.com.vitordalto.totalsegmentator.isix
-MARKETING_VERSION = 1.7
-CURRENT_PROJECT_VERSION = 13
+MARKETING_VERSION = 1.8
+CURRENT_PROJECT_VERSION = 14
 
 // The class that adopts IsiXPlugin. Info.plist names it qualified by the Swift
 // module, $(PRODUCT_MODULE_NAME).$(ISIX_PLUGIN_ENTRY_CLASS): a bare class name

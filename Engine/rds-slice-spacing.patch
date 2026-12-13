@@ -1,0 +1,96 @@
+diff --git a/crates/rds-domain/src/loader.rs b/crates/rds-domain/src/loader.rs
+index ef2378e..6afd872 100644
+--- a/crates/rds-domain/src/loader.rs
++++ b/crates/rds-domain/src/loader.rs
+@@ -1533,8 +1533,27 @@ fn stack_slices<T>(
+                 "Non-uniform slice spacing (median {:.3} mm, max deviation {:.3} mm) - using median",
+                 median, max_dev
+             ));
++            return median.max(1e-6);
++        }
++        // Evenly spaced slices: the least-squares gap over the whole stack.
++        // Positions written with a few decimals make each gap, and so their
++        // median, off by up to the rounding step; summed over hundreds of
++        // slices that puts the last ones a hundredth of a millimetre or more
++        // away from the lattice, while the fit stays within the rounding.
++        let mean_k = (nz - 1) as f64 / 2.0;
++        let mean_p = slices.iter().map(|s| geom(s).proj).sum::<f64>() / nz as f64;
++        let (mut num, mut den) = (0.0, 0.0);
++        for (k, s) in slices.iter().enumerate() {
++            let dk = k as f64 - mean_k;
++            num += dk * (geom(s).proj - mean_p);
++            den += dk * dk;
++        }
++        let fitted = num / den;
++        if fitted.is_finite() && fitted > 1e-6 {
++            fitted
++        } else {
++            median.max(1e-6)
+         }
+-        median.max(1e-6)
+     } else {
+         geom(&slices[0]).thickness.unwrap_or(1.0).max(1e-6)
+     }
+@@ -2056,4 +2075,62 @@ mod tests {
+         // ... but only within the day: 23 h of delay is a broken header.
+         assert!(suv_bw_factor(70.0, 370e6, hl, 23.0 * 3600.0).is_none());
+     }
++
++    /// Positions written with four decimals: the median gap is off by the
++    /// rounding, the fitted one keeps every slice within it.
++    #[test]
++    fn evenly_spaced_slices_are_stacked_at_their_fitted_gap() {
++        let slice = |proj: f64| SliceGeom {
++            pos: Vec3::new(0.0, 0.0, proj),
++            proj,
++            rows: 2,
++            cols: 2,
++            row_dir: Vec3::new(1.0, 0.0, 0.0),
++            col_dir: Vec3::new(0.0, 1.0, 0.0),
++            spacing: [1.0, 1.0],
++            for_uid: "2.25.1".into(),
++            window: None,
++            thickness: None,
++        };
++        // Four-decimal positions of this gap step by 0.6999 or 0.7000, and the
++        // median, 0.7000, would put the last slice 0.014 mm off.
++        let true_gap = 0.69996;
++        let mut slices: Vec<SliceGeom> = (0..355)
++            .rev()
++            .map(|k| slice(((-1234.56789 + k as f64 * true_gap) * 1e4).round() / 1e4))
++            .collect();
++        let mut warnings = Vec::new();
++        let gap = stack_slices(&mut slices, |g| g, &mut warnings);
++        assert!(warnings.is_empty(), "{warnings:?}");
++        assert!((gap - true_gap).abs() < 1e-6, "gap {gap}");
++        let first = slices[0].proj;
++        let worst = slices
++            .iter()
++            .enumerate()
++            .map(|(k, s)| (s.proj - (first + k as f64 * gap)).abs())
++            .fold(0.0, f64::max);
++        assert!(worst < 1e-4, "worst {worst}");
++    }
++
++    /// A stack with a gap in it keeps the median, and says so.
++    #[test]
++    fn unevenly_spaced_slices_keep_the_median_gap() {
++        let slice = |proj: f64| SliceGeom {
++            pos: Vec3::new(0.0, 0.0, proj),
++            proj,
++            rows: 2,
++            cols: 2,
++            row_dir: Vec3::new(1.0, 0.0, 0.0),
++            col_dir: Vec3::new(0.0, 1.0, 0.0),
++            spacing: [1.0, 1.0],
++            for_uid: "2.25.1".into(),
++            window: None,
++            thickness: None,
++        };
++        let mut slices: Vec<SliceGeom> =
++            [0.0, 2.0, 4.0, 10.0, 12.0].into_iter().map(slice).collect();
++        let mut warnings = Vec::new();
++        assert_eq!(stack_slices(&mut slices, |g| g, &mut warnings), 2.0);
++        assert_eq!(warnings.len(), 1);
++    }
+ }

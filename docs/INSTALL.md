@@ -1,6 +1,6 @@
 # Instalação e teste no Mac ARM64
 
-Requisitos para compilar: Xcode com licença aceita, Rust ARM64 1.89 ou mais recente e as cópias upstream em `Dependencies/upstream/`. Use IsiXPluginTemplate no commit `0d16687901b903f67b1bc10de12685587bb1606a` e RDS no commit `f99236cc15ff6783cb4f8a703be6b63901306d80`. Para carregar o bundle, use uma edição do IsiX com suporte a plugins. A edição da Mac App Store não carrega plugins segundo o template.
+Requisitos para compilar: Xcode com licença aceita, Rust ARM64 1.95 ou mais recente e as cópias upstream em `Dependencies/upstream/`. O egui 0.36 do RDS exige Rust 1.95. O primeiro build também baixa o DICOM-Rust pela tag `v0.1.0` do GitHub, fixada no `Cargo.lock` do patch. Use IsiXPluginTemplate no commit `0d16687901b903f67b1bc10de12685587bb1606a` e RDS no commit `f99236cc15ff6783cb4f8a703be6b63901306d80`. Para carregar o bundle, use uma edição do IsiX com suporte a plugins. A edição da Mac App Store não carrega plugins segundo o template.
 
 Em um clone novo, prepare as duas dependências nos commits fixados.
 
