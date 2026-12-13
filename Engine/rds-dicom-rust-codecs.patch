@@ -85,10 +85,10 @@ index 0c8082a..92ef13d 100644
  image = { version = "0.25", default-features = false, features = ["png"] }
 diff --git a/crates/rds-domain/src/extra_codecs.rs b/crates/rds-domain/src/extra_codecs.rs
 new file mode 100644
-index 0000000..f3c42fd
+index 0000000..b51babf
 --- /dev/null
 +++ b/crates/rds-domain/src/extra_codecs.rs
-@@ -0,0 +1,457 @@
+@@ -0,0 +1,528 @@
 +//! Pixel data in the compressed transfer syntaxes dicom-rs is not built
 +//! with here: JPEG 2000 and High-Throughput JPEG 2000 (`.4.90`, `.4.91`,
 +//! `.4.201`-`.4.203`), JPEG-LS (`.4.80`, `.4.81`), 12-bit JPEG
@@ -102,10 +102,9 @@ index 0000000..f3c42fd
 +//! DICOM-Rust (`dicom-rust`, pure Rust, no unsafe in its codecs).
 +//!
 +//! A JPEG 2000 codestream that says unsigned while Pixel Representation
-+//! says signed is common in the field (the encoder was given the stored
-+//! bits as they are). DICOM-Rust's file-level decoder refuses it; such a
-+//! frame is decoded again through its codec-level entry point with the
-+//! samples reinterpreted as signed, as OpenJPEG-based readers do.
++//! says signed can be reinterpreted after frame and resource validation.
++//! The codec-level error must identify a signedness mismatch before the
++//! retry. Other failures never switch to the permissive policy.
 +//!
 +//! The stored values are mapped by the modality LUT the way the loader maps
 +//! dicom-rs's output (`ModalityLutOption::Default`): slope × stored +
@@ -114,13 +113,16 @@ index 0000000..f3c42fd
 +//! loader's direct path, so a slice decoded either way gives the same
 +//! volume, which the tests below check through every syntax.
 +
-+use std::path::Path;
++use std::{path::Path, sync::{Arc, OnceLock}};
 +
-+use anyhow::{anyhow, bail, Context, Result};
++use anyhow::{anyhow, bail, ensure, Result};
 +use dicom_dictionary_std::tags;
 +use dicom_object::DefaultDicomObject;
 +use dicom_rust::codec::jpeg2000;
 +use dicom_rust::net::ul::Ctx;
++use dicom_rust::object::Object;
++use dicom_rust::pixel::codec_router::{Codec, CodecRegistry, DecodeContext};
++use dicom_rust::pixel::pixeldata::{extract_metadata, Frames, PixelData, PixelError, PixelErrorKind};
 +use dicom_rust::pixel::frame_reader::{FrameReader, FrameReaderOptions};
 +use dicom_rust::pixel::transcode::DecoderRegistry;
 +use dicom_rust::pixel::Metadata;
@@ -135,21 +137,7 @@ index 0000000..f3c42fd
 +/// Decode the single frame of `path` (already parsed by dicom-rs as
 +/// `obj`) with DICOM-Rust and apply its modality LUT.
 +pub fn decode_slice(path: &Path, obj: &DefaultDicomObject) -> Result<Slice> {
-+    let (bytes, meta) = match decode_frame(path) {
-+        Ok(frame) => frame,
-+        Err(e) => {
-+            let uid = obj.meta().transfer_syntax().trim_end_matches(['\0', ' ']);
-+            let registration = match uid {
-+                "1.2.840.10008.1.2.4.90" | "1.2.840.10008.1.2.4.91" => jpeg2000::Registration::Core,
-+                "1.2.840.10008.1.2.4.201"
-+                | "1.2.840.10008.1.2.4.202"
-+                | "1.2.840.10008.1.2.4.203" => jpeg2000::Registration::CoreHtj2k,
-+                _ => return Err(e),
-+            };
-+            decode_jpeg2000_unsigned_as_signed(obj, uid, registration)
-+                .with_context(|| format!("{e:#}"))?
-+        }
-+    };
++    let (bytes, meta) = decode_frame(path, FrameReaderOptions::default())?;
 +    let format = dicom_rust::pixel::sample_format(&meta, false);
 +    // Masked to Bits Stored and sign-extended when Pixel Representation
 +    // says so.
@@ -157,8 +145,8 @@ index 0000000..f3c42fd
 +        dicom_rust::pixel::samples::stored_samples(&Ctx::background(), &bytes, &format, 0)
 +            .map_err(|e| anyhow!("{e}"))?;
 +    let (rows, cols) = (usize::from(meta.rows), usize::from(meta.columns));
-+    if stored.len() < rows * cols {
-+        bail!("pixel buffer smaller than Rows×Columns");
++    if stored.len() != rows * cols {
++        bail!("pixel buffer does not match Rows×Columns");
 +    }
 +    let (slope, intercept) = rescale(obj);
 +    let data = stored[..rows * cols]
@@ -172,100 +160,110 @@ index 0000000..f3c42fd
 +}
 +
 +/// The frame, little-endian, and the decoded image's metadata.
-+fn decode_frame(path: &Path) -> Result<(Vec<u8>, Metadata)> {
++fn decode_frame(path: &Path, options: FrameReaderOptions) -> Result<(Vec<u8>, Metadata)> {
 +    let file = dicom_rust::object::open_file(path).map_err(|(_, e)| anyhow!("{e}"))?;
 +    let reader = FrameReader::new(
 +        &file,
 +        FrameReaderOptions {
-+            // The plain registry leaves JPEG XL out.
-+            decoder: Some(DecoderRegistry::BuiltinWithJpegXl),
-+            ..Default::default()
++            decoder: Some(decoders()),
++            max_frames: 1,
++            ..options
 +        },
 +    )
 +    .map_err(|e| anyhow!("{e}"))?;
 +    let header = reader.metadata();
-+    if header.number_of_frames > 1 {
-+        bail!("multi-frame image not supported as part of a series");
-+    }
-+    if header.samples_per_pixel != 1 {
-+        bail!(
-+            "{} samples per pixel: only one-sample images make a volume",
-+            header.samples_per_pixel
-+        );
++    if header.number_of_frames != 1 || header.samples_per_pixel != 1 {
++        bail!("each slice must have one frame and one sample per pixel");
 +    }
 +    reader.frame(0).map_err(|e| anyhow!("{e}"))
 +}
 +
-+/// A JPEG 2000 frame whose codestream is unsigned while Pixel
-+/// Representation is 1: the fragments dicom-rs read, decoded with the
-+/// samples taken as signed.
-+fn decode_jpeg2000_unsigned_as_signed(
-+    obj: &DefaultDicomObject,
-+    uid: &str,
-+    registration: jpeg2000::Registration,
-+) -> Result<(Vec<u8>, Metadata)> {
-+    let us = |tag| -> Result<u16> {
-+        obj.element(tag)
-+            .ok()
-+            .and_then(|e| e.to_int::<u16>().ok())
-+            .with_context(|| format!("missing {tag}"))
-+    };
-+    let meta = jpeg2000::Metadata {
-+        rows: us(tags::ROWS)?,
-+        columns: us(tags::COLUMNS)?,
-+        samples_per_pixel: us(tags::SAMPLES_PER_PIXEL)?,
-+        bits_allocated: us(tags::BITS_ALLOCATED)?,
-+        bits_stored: us(tags::BITS_STORED)?,
-+        high_bit: us(tags::HIGH_BIT)?,
-+        pixel_representation: us(tags::PIXEL_REPRESENTATION)?,
-+        number_of_frames: 1,
-+        photometric_interpretation: obj
-+            .element(tags::PHOTOMETRIC_INTERPRETATION)
-+            .ok()
-+            .and_then(|e| e.to_str().ok())
-+            .map(|s| s.trim().to_string())
-+            .unwrap_or_default(),
-+        ..jpeg2000::Metadata::default()
-+    };
-+    if meta.samples_per_pixel != 1 || meta.pixel_representation != 1 {
-+        bail!("not a signed one-sample image");
++fn decoders() -> DecoderRegistry {
++    static DECODERS: OnceLock<DecoderRegistry> = OnceLock::new();
++    *DECODERS.get_or_init(|| {
++        let registry = CodecRegistry::new(DecoderRegistry::BuiltinWithJpegXl);
++        let codec = Arc::new(Jpeg2000);
++        for uid in [
++            jpeg2000::UID_LOSSLESS, jpeg2000::UID_LOSSY,
++            jpeg2000::UID_HTJ2K_LOSSLESS, jpeg2000::UID_HTJ2K_LOSSLESS_RPCL,
++            jpeg2000::UID_HTJ2K,
++        ] {
++            registry.register_codec(uid, codec.clone()).expect("valid transfer syntax UID");
++        }
++        registry.into_decoder_registry()
++    })
++}
++
++struct Jpeg2000;
++
++impl Codec for Jpeg2000 {
++    fn decode(
++        &self, _: &DecodeContext, pixel: &PixelData<'_>, object: &Object,
++    ) -> std::result::Result<Frames, PixelError> {
++        // FrameReader has already enforced the frame layout, offset tables,
++        // metadata and decompression limits. The registry receives one
++        // contiguous frame assembled from its DICOM fragments.
++        let PixelData::Encapsulated { fragments: [frame], .. } = pixel else {
++            return Err(PixelError::custom(PixelErrorKind::Other, "expected one JPEG 2000 frame"));
++        };
++        let m = extract_metadata(object)?;
++        let meta = jpeg2000::Metadata {
++            rows: m.rows, columns: m.columns, samples_per_pixel: m.samples_per_pixel,
++            bits_allocated: m.bits_allocated, bits_stored: m.bits_stored, high_bit: m.high_bit,
++            pixel_representation: m.pixel_representation, number_of_frames: m.number_of_frames,
++            planar_configuration: m.planar_configuration,
++            planar_configuration_present: m.planar_configuration_present,
++            photometric_interpretation: m.photometric_interpretation,
++        };
++        decode_jpeg2000(frame, &meta)
++            .map_err(|error| PixelError::custom(PixelErrorKind::Other, error.to_string()))
 +    }
-+    let fragments = obj
-+        .element(tags::PIXEL_DATA)
-+        .ok()
-+        .and_then(|e| e.value().fragments())
-+        .context("no encapsulated pixel data")?;
-+    // A single-frame image: its fragments, in order, are the codestream.
-+    let frame: Vec<&[u8]> = fragments.iter().map(Vec::as_slice).collect();
-+    let decoded = jpeg2000::decode_frames(
-+        &frame,
-+        &meta,
-+        uid,
-+        registration,
-+        jpeg2000::CoreOptions {
-+            signedness_mismatch: jpeg2000::SignednessPolicy::ReinterpretUnsignedAsSigned,
-+            ..Default::default()
-+        },
-+    )
-+    .map_err(|e| anyhow!("{e}"))?;
-+    let bytes = decoded
-+        .data
-+        .into_iter()
-+        .next()
-+        .context("no frame decoded")?;
-+    let meta = Metadata {
-+        rows: meta.rows,
-+        columns: meta.columns,
-+        samples_per_pixel: meta.samples_per_pixel,
-+        bits_allocated: meta.bits_allocated,
-+        bits_stored: meta.bits_stored,
-+        high_bit: meta.high_bit,
-+        pixel_representation: meta.pixel_representation,
-+        number_of_frames: 1,
-+        photometric_interpretation: meta.photometric_interpretation,
-+        ..Metadata::default()
++}
++
++fn decode_jpeg2000(frame: &[u8], meta: &jpeg2000::Metadata) -> Result<Frames> {
++    // The full-frame API wraps per-frame failures in ErrorKind::Frame. The
++    // partial API with a default request decodes the entire image and
++    // preserves the codec's typed error.
++    let request = jpeg2000::PartialRequest::default();
++    let options = jpeg2000::CoreOptions::default();
++    let decoded = match jpeg2000::decode_partial(frame, meta, request, options) {
++        Ok(decoded) => decoded,
++        Err(error) if error.kind() == jpeg2000::ErrorKind::SignednessMismatch
++            && meta.pixel_representation == 1 && meta.number_of_frames == 1
++            && meta.samples_per_pixel == 1 =>
++        {
++            ensure!(frame.ends_with(&[0xff, 0xd9]) || frame.ends_with(&[0xff, 0xd9, 0]),
++                "JPEG 2000 end-of-codestream marker missing");
++            let stream = jpeg2000::j2kcore::parse_codestream(frame)?;
++            let [component] = stream.components.as_slice() else {
++                bail!("expected one JPEG 2000 component");
++            };
++            ensure!(!component.signed && component.depth == i64::from(meta.bits_stored)
++                && component.dx == 1 && component.dy == 1,
++                "JPEG 2000 component disagrees with signed DICOM samples");
++            #[cfg(test)]
++            JPEG2000_RETRIES.with(|count| count.set(count.get() + 1));
++            jpeg2000::decode_partial(frame, meta, request, jpeg2000::CoreOptions {
++                signedness_mismatch: jpeg2000::SignednessPolicy::ReinterpretUnsignedAsSigned,
++                ..options
++            })?
++        }
++        Err(error) => return Err(error.into()),
 +    };
-+    Ok((bytes, meta))
++    let bytes = usize::from(meta.rows) * usize::from(meta.columns)
++        * usize::from(meta.bits_allocated / 8);
++    ensure!(decoded.rows == usize::from(meta.rows) && decoded.columns == usize::from(meta.columns)
++        && matches!(decoded.data.as_slice(), [frame] if frame.len() == bytes),
++        "decoded JPEG 2000 frame size mismatch");
++    Ok(Frames {
++        rows: decoded.rows, columns: decoded.columns, data: decoded.data,
++        ..Frames::default()
++    })
++}
++
++#[cfg(test)]
++thread_local! {
++    static JPEG2000_RETRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 +}
 +
 +/// Rescale Slope and Intercept, a missing or zero slope read as 1.
@@ -539,12 +537,85 @@ index 0000000..f3c42fd
 +                to
 +            })
 +            .collect();
-+        // DICOM-Rust's file-level decoder refuses these frames.
-+        assert!(super::decode_frame(&encoded[0]).is_err());
++        // The built-in strict decoder refuses these frames. The override
++        // makes exactly one typed retry per affected slice.
++        let file = dicom_rust::object::open_file(&encoded[0]).map_err(|(_, e)| e).unwrap();
++        let reader = super::FrameReader::new(&file, super::FrameReaderOptions::default()).unwrap();
++        assert!(reader.frame(0).is_err());
++        super::JPEG2000_RETRIES.with(|count| count.set(0));
++        let recovered = super::decode_frame(&encoded[0], Default::default()).unwrap();
++        assert_eq!(recovered.1.pixel_representation, 1);
++        super::JPEG2000_RETRIES.with(|count| assert_eq!(count.get(), 1));
++        assert!(native.volume.min_value < 0 && native.volume.max_value > 0);
 +        let study = crate::loader::load_files(&encoded, "test", &Progress::default()).unwrap();
 +        assert!(study.volume.data == native.volume.data, "voxels differ");
 +        let _ = std::fs::remove_dir_all(&dir);
 +    }
++
++    #[test]
++    fn jpeg2000_rejects_invalid_slices_before_signedness_retry() {
++        const BITS_STORED: Tag = Tag::new(0x0028, 0x0101);
++        const HIGH_BIT: Tag = Tag::new(0x0028, 0x0102);
++        const PIXEL_REPRESENTATION: Tag = Tag::new(0x0028, 0x0103);
++        const SAMPLES_PER_PIXEL: Tag = Tag::new(0x0028, 0x0002);
++        const COLUMNS: Tag = Tag::new(0x0028, 0x0011);
++        const NUMBER_OF_FRAMES: Tag = Tag::new(0x0028, 0x0008);
++        const PIXEL_DATA: Tag = Tag::new(0x7FE0, 0x0010);
++        let dir = scratch("invalid-j2k");
++        let files = ct_files(&dir);
++        let uid = jpeg2000::UID_LOSSLESS;
++        let options = writing(j2k_lossless(uid));
++        let native = dicom_rust::object::open_file(&files[0]).map_err(|(_, error)| error).unwrap();
++        let mut unsigned = native.clone();
++        unsigned.dataset.set_us(PIXEL_REPRESENTATION, &[0]);
++        let (encoded, _) = transcode_file(&unsigned, uid, &options).unwrap();
++        let assert_rejected = |file, limits| {
++            let path = dir.join("invalid.dcm");
++            std::fs::write(&path, writer::write_file(&file).unwrap()).unwrap();
++            super::JPEG2000_RETRIES.with(|count| count.set(0));
++            assert!(super::decode_frame(&path, super::FrameReaderOptions {
++                limits, ..Default::default()
++            }).is_err());
++            super::JPEG2000_RETRIES.with(|count| assert_eq!(count.get(), 0));
++        };
++
++        let mut inverse = native.clone();
++        inverse.dataset.set_us(PIXEL_REPRESENTATION, &[1]);
++        let (mut inverse, _) = transcode_file(&inverse, uid, &options).unwrap();
++        inverse.dataset.set_us(PIXEL_REPRESENTATION, &[0]);
++        assert_rejected(inverse, Default::default());
++
++        let mut mismatch = encoded;
++        mismatch.dataset.set_us(PIXEL_REPRESENTATION, &[1]);
++        for (tag, value) in [(HIGH_BIT, 0), (SAMPLES_PER_PIXEL, 3), (COLUMNS, 1)] {
++            let mut invalid = mismatch.clone();
++            invalid.dataset.set_us(tag, &[value]);
++            assert_rejected(invalid, Default::default());
++        }
++        let mut wrong_depth = mismatch.clone();
++        wrong_depth.dataset.set_us(BITS_STORED, &[12]);
++        wrong_depth.dataset.set_us(HIGH_BIT, &[11]);
++        assert_rejected(wrong_depth, Default::default());
++
++        let mut extra = mismatch.clone();
++        extra.dataset.set_is(NUMBER_OF_FRAMES, &[2]).unwrap();
++        assert_rejected(extra, Default::default());
++
++        let mut limited: dicom_rust::pixel::transcode::DecompressLimits = Default::default();
++        limited.max_input_bytes = 16;
++        assert_rejected(mismatch.clone(), limited);
++
++        let mut truncated = mismatch;
++        let mut pixel = truncated.dataset.get(PIXEL_DATA).unwrap().clone();
++        let dicom_rust::object::Value::Fragments { fragments, .. } = &mut pixel.value else {
++            panic!("encapsulated pixel data expected");
++        };
++        fragments[0].truncate(32);
++        truncated.dataset.put(pixel);
++        assert_rejected(truncated, Default::default());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
 +}
 diff --git a/crates/rds-domain/src/lib.rs b/crates/rds-domain/src/lib.rs
 index f1f8419..d7abc1c 100644

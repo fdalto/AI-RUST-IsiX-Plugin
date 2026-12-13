@@ -36,12 +36,12 @@ The Total v2 and v3 variants can suggest an anatomical profile based on the stud
 
 1. Follow the [installation guide in Portuguese](docs/INSTALL.md) to set up the dependencies, build, and install the plugin.
 2. Open a CT series in the 2D viewer and select **AI-RUST-IsiX-Plugin** under **Plugins → Other** (**Outros** in Portuguese).
-3. Choose a category and model. If you need the model weights, click **Instalar pesos** (Install weights); the plugin then runs the model on a synthetic volume (twice for TotalSegmentator models, in f32 and in f16) so that the first segmentation starts with its GPU kernels already chosen. Choose **GPU (Metal)** or **CPU**, then click **Executar segmentação** (Run segmentation). With the GPU and a TotalSegmentator (nnU-Net) model, **Meia precisão** (half precision) runs the network in f16: about a third faster at 1.5 mm, with some voxels at the borders of the structures labelled differently. It is off by default.
-4. To also get the color review series, check its option before running (off by default: it adds about ten seconds per run). Click **Abrir revisão** (Open review) or press **Control + Shift + R** with the source CT in focus to reopen the latest review series in the current session. Click **Mostrar SEG no Finder** (Show SEG in Finder) to locate `seg.dcm`.
+3. Choose a category, model and backend. Click **Instalar pesos** (Install weights) if needed. After downloading with GPU selected, the plugin tunes f32 and then f16 if the model supports it. With CPU selected, tuning is deferred. For weights already on disk, select **GPU (Metal)** and click **Ajustar GPU** (Tune GPU) to tune the selected precision offline. The default is f32. **Meia precisão** (Half precision) is optional for supported models and can change labels at structure boundaries. Tuning uses synthetic data and can take time on first use. Click **Cancelar** to interrupt it. Previously installed weights remain available.
+4. To create a color review series, enable **Gerar série de revisão com overlay colorido** before clicking **Executar segmentação** (Run segmentation). The option is off by default. The series name ends in the model used, for example `_TotalSegmentator_v3_3mm` or `_MONAI_3mm`. Use **Abrir revisão** (Open review) or **Control + Shift + R** with the source CT in focus to reopen the latest review for that series in the current session. Use **Mostrar SEG no Finder** (Show SEG in Finder) to locate `seg.dcm`.
 
 ### Local benchmarks
 
-Measured with version 1.7. Version 1.8 roughly halves TotalSegmentator's 1.5 mm GPU inference and removes the review series from the default run; see [STATUS.md](STATUS.md#versão-18--desempenho-e-sintaxes-de-transferência).
+Measured with version 1.7. The 1.8 results in [STATUS.md](STATUS.md#versão-18--desempenho-e-sintaxes-de-transferência) cover additional studies and configurations.
 
 One run per model on an **Apple M4 with 24 GiB of unified memory**, using Metal and the same **183-slice abdomen / pelvis CT at 512 × 512**. Total time includes reading, inference, and export of the SEG and review pixels when output was available. Model weights were already installed, and inference ran offline. The timing excludes import into the IsiX interface.
 
@@ -122,12 +122,12 @@ As variantes Total v2 e v3 podem sugerir um perfil anatômico pela descrição d
 
 1. Siga o [guia de instalação](docs/INSTALL.md) para preparar as dependências, compilar e instalar o plugin.
 2. Abra uma série de TC no visor 2D e selecione **Plugins → Outros → AI-RUST-IsiX-Plugin**.
-3. Escolha a categoria e o modelo. Se necessário, clique em **Instalar pesos**; em seguida, o plugin roda o modelo num volume sintético (duas vezes nos modelos TotalSegmentator, em f32 e em f16) para que a primeira segmentação já comece com os kernels da GPU escolhidos. Selecione **GPU (Metal)** ou **CPU** e clique em **Executar segmentação**. Com a GPU e um modelo TotalSegmentator (nnU-Net), **Meia precisão** roda a rede em f16: cerca de um terço mais rápido a 1,5 mm, com alguns voxels nas bordas das estruturas rotulados de outro modo. Vem desmarcada.
-4. Para gerar também a série de revisão colorida, marque a opção antes de executar (desmarcada por padrão: acrescenta cerca de dez segundos por execução). Use **Abrir revisão** ou pressione **Control + Shift + R** com a TC original em foco para reabrir a última série de revisão nessa sessão. Use **Mostrar SEG no Finder** para localizar o arquivo `seg.dcm`.
+3. Escolha a categoria, o modelo e o backend. Se necessário, clique em **Instalar pesos**. Com GPU selecionada, depois do download o plugin ajusta f32 e, se o modelo oferecer suporte, f16. Com CPU selecionada, o ajuste é adiado. Para pesos já disponíveis, selecione **GPU (Metal)** e clique em **Ajustar GPU** para ajustar offline a precisão selecionada. O padrão é f32. **Meia precisão** é opcional nos modelos compatíveis e pode mudar rótulos nas bordas das estruturas. O ajuste usa dados sintéticos e pode demorar na primeira vez. Use **Cancelar** para interrompê-lo. Os pesos instalados ficam disponíveis.
+4. Para gerar a revisão colorida, marque **Gerar série de revisão com overlay colorido** antes de clicar em **Executar segmentação**. A opção vem desmarcada. O nome da série termina com o modelo usado, como `_TotalSegmentator_v3_3mm` ou `_MONAI_3mm`. Use **Abrir revisão** ou pressione **Control + Shift + R** com a TC original em foco para reabrir a última revisão dessa série na sessão. Use **Mostrar SEG no Finder** para localizar `seg.dcm`.
 
 ### Benchmarks locais
 
-Medido na versão 1.7. A versão 1.8 reduz a cerca de metade a inferência de 1,5 mm do TotalSegmentator na GPU e tira a série de revisão da execução padrão; veja o [STATUS.md](STATUS.md#versão-18--desempenho-e-sintaxes-de-transferência).
+Medido na versão 1.7. Os resultados da 1.8 em [STATUS.md](STATUS.md#versão-18--desempenho-e-sintaxes-de-transferência) cobrem outros estudos e configurações.
 
 Uma execução por modelo em **Apple M4 com 24 GiB de memória unificada**, usando Metal e a mesma **TC de abdome / pelve com 183 cortes de 512 × 512**. O tempo total inclui leitura, inferência e exportação do SEG e dos pixels de revisão quando houve saída. Os pesos já estavam instalados e a inferência ocorreu offline. A medição exclui a importação na interface do IsiX.
 

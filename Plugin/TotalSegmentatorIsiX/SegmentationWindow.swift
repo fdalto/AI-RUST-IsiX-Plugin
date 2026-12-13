@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class SegmentationWindow: NSWindowController {
+final class SegmentationWindow: NSWindowController, NSWindowDelegate {
     private let categories = NSPopUpButton()
     private let models = NSPopUpButton()
     private let profiles = NSPopUpButton()
@@ -23,6 +23,7 @@ final class SegmentationWindow: NSWindowController {
     private let execute = NSButton()
     private let cancelButton = NSButton()
     private let installWeights = NSButton(title: "Instalar pesos", target: nil, action: nil)
+    private let tuneGPU = NSButton(title: "Ajustar GPU", target: nil, action: nil)
     private let folder = NSButton(title: "Escolher pasta de saída…", target: nil, action: nil)
     private let copySEGFolder = NSButton(title: "Copiar pasta do SEG", target: nil, action: nil)
     private let reveal = NSButton(title: "Mostrar SEG no Finder", target: nil, action: nil)
@@ -41,20 +42,33 @@ final class SegmentationWindow: NSWindowController {
     private(set) var destination: URL?
     private let activity = NSProgressIndicator()
     private let start: (SegmentationModel, AnatomicalProfile, String) throws -> Void
-    private let install: (SegmentationModel) -> Void
+    private let install: (SegmentationModel, Bool) -> Void
+    private let tune: (SegmentationModel, String) -> Void
     private let cancel: () -> Void
+    private let onClose: () -> Void
+
+    private var usesGPU: Bool { backend.indexOfSelectedItem == 0 }
+    private var device: String {
+        guard usesGPU else { return "cpu" }
+        return offersHalfPrecision && halfPrecision.state == .on ? "gpu-half" : "gpu"
+    }
 
     init(series: String, suggested: AnatomicalProfile,
          start: @escaping (SegmentationModel, AnatomicalProfile, String) throws -> Void,
-         install: @escaping (SegmentationModel) -> Void, cancel: @escaping () -> Void) {
+         install: @escaping (SegmentationModel, Bool) -> Void,
+         tune: @escaping (SegmentationModel, String) -> Void,
+         cancel: @escaping () -> Void, onClose: @escaping () -> Void) {
         self.start = start
         self.suggested = suggested
         self.install = install
+        self.tune = tune
         self.cancel = cancel
+        self.onClose = onClose
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 610),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
         super.init(window: window)
+        window.delegate = self
         window.title = "AI-RUST-IsiX-Plugin"
         window.center()
 
@@ -71,6 +85,10 @@ final class SegmentationWindow: NSWindowController {
         installWeights.target = self
         installWeights.action = #selector(installSelectedWeights)
         installWeights.isEnabled = false
+        tuneGPU.target = self
+        tuneGPU.action = #selector(tuneSelectedModel)
+        tuneGPU.isEnabled = false
+        tuneGPU.toolTip = "Ajusta a precisão selecionada com dados sintéticos. A primeira execução pode demorar."
         // The review series costs about ten seconds per run in the host (one RGB
         // image per slice, written and imported) and a temporary file of 4 bytes
         // per voxel, so it is asked for rather than made every time.
@@ -81,7 +99,7 @@ final class SegmentationWindow: NSWindowController {
         // Off by default: f16 moves some labels at the borders of the structures.
         halfPrecision.state = .off
         halfPrecision.isEnabled = false
-        halfPrecision.toolTip = "Executa as redes nnU-Net em f16 na GPU: cerca de um terço mais rápido a 1,5 mm e menos memória. Alguns voxels nas bordas das estruturas podem mudar de rótulo."
+        halfPrecision.toolTip = "Executa as redes nnU-Net em f16 na GPU. Alguns voxels nas bordas das estruturas podem mudar de rótulo."
         execute.title = "Executar segmentação"
         execute.bezelStyle = .rounded
         execute.target = self
@@ -122,10 +140,10 @@ final class SegmentationWindow: NSWindowController {
         scroll.widthAnchor.constraint(equalToConstant: 530).isActive = true
         scroll.heightAnchor.constraint(equalToConstant: 140).isActive = true
 
-        let backendRow = NSStackView(views: [NSTextField(labelWithString: "Backend"), backend, halfPrecision])
+        let backendRow = NSStackView(views: [NSTextField(labelWithString: "Backend"), backend, halfPrecision, tuneGPU])
         let buttons = NSStackView(views: [execute, installWeights, cancelButton, activity])
         let help = NSTextField(wrappingLabelWithString:
-            "A série com sufixo _TotalSegmentator abre automaticamente após a importação no estudo. Para reabrir a revisão, clique em Abrir revisão ou pressione ⌃⇧R na TC de origem, na mesma sessão. Para a máscara editável, clique em Copiar pasta do SEG. Na TC 2D, abra Superfícies SEG… → Importar SEG…, pressione ⌘⇧G, cole o caminho e selecione seg.dcm.")
+            "Se habilitada, a série de revisão recebe um sufixo com o modelo e abre após a importação. Para reabrir a revisão, clique em Abrir revisão ou pressione ⌃⇧R na TC de origem, na mesma sessão. Para a máscara editável, clique em Copiar pasta do SEG. Na TC 2D, abra Superfícies SEG… → Importar SEG…, pressione ⌘⇧G, cole o caminho e selecione seg.dcm.")
         help.widthAnchor.constraint(equalToConstant: 530).isActive = true
         let content = NSStackView(views: [
             NSTextField(wrappingLabelWithString: series),
@@ -145,6 +163,8 @@ final class SegmentationWindow: NSWindowController {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func windowWillClose(_ notification: Notification) { onClose() }
 
     func showCatalog(_ catalog: [SegmentationModel]) {
         let previousGroup = categories.titleOfSelectedItem
@@ -178,7 +198,7 @@ final class SegmentationWindow: NSWindowController {
     }
 
     @objc private func backendChanged() {
-        updateControls(busy: false)
+        updateControls(busy: busy)
     }
 
     @objc private func profileChanged() {
@@ -186,9 +206,10 @@ final class SegmentationWindow: NSWindowController {
     }
 
     @objc private func modelChanged() {
-        updateControls(busy: false)
+        updateControls(busy: busy)
         guard let model = selectedModel else { return }
         profiles.selectItem(at: model.profiles ? profileIndex : 1)
+        guard !busy else { return }
         let detail = model.ready
             ? "Pesos instalados."
             : "Download estimado de \(ByteCountFormatter.string(fromByteCount: model.downloadBytes, countStyle: .decimal))."
@@ -196,23 +217,38 @@ final class SegmentationWindow: NSWindowController {
         status.stringValue = "\(model.classes) classes disponíveis · \(detail)\(profileHint)"
     }
 
+    private var busy = false
+    private var cancelling = false
+
     private func updateControls(busy: Bool) {
+        self.busy = busy
         categories.isEnabled = !busy && !catalog.isEmpty
         models.isEnabled = !busy && selectedModel != nil
         profiles.isEnabled = !busy && selectedModel?.profiles == true
         installWeights.isEnabled = !busy && selectedModel?.ready == false
+        tuneGPU.isEnabled = !busy && usesGPU && selectedModel?.ready == true
         execute.isEnabled = !busy && selectedModel?.ready == true
         folder.isEnabled = !busy
         preview.isEnabled = !busy
         backend.isEnabled = !busy
         halfPrecision.isEnabled = !busy && offersHalfPrecision
-        cancelButton.isEnabled = busy
+        cancelButton.isEnabled = busy && !cancelling
         if busy { activity.startAnimation(nil) } else { activity.stopAnimation(nil) }
     }
 
     @objc private func installSelectedWeights() {
         guard let model = selectedModel, !model.ready else { return }
-        install(model)
+        install(model, usesGPU)
+    }
+
+    @objc private func tuneSelectedModel() {
+        guard let model = selectedModel, model.ready, usesGPU else { return }
+        tune(model, device)
+    }
+
+    func beginTuning() {
+        diagnosticsStarted = .now
+        updateControls(busy: true)
     }
 
     func showInstalling(_ model: SegmentationModel) {
@@ -222,10 +258,8 @@ final class SegmentationWindow: NSWindowController {
         updateControls(busy: true)
     }
 
-    func showWarmingUp(_ model: SegmentationModel, halfPrecision: Bool = false) {
-        status.stringValue = halfPrecision
-            ? "Ajustando os kernels de meia precisão para \(model.title)…"
-            : "Ajustando os kernels da GPU para \(model.title)…"
+    func showWarmingUp(_ model: SegmentationModel, precision: String) {
+        status.stringValue = "Ajustando GPU para \(model.title) em \(precision) com dados sintéticos…"
         log(status.stringValue)
     }
 
@@ -257,6 +291,7 @@ final class SegmentationWindow: NSWindowController {
     }
 
     func showFinished(_ message: String) {
+        cancelling = false
         status.stringValue = message
         log(message)
         updateControls(busy: false)
@@ -271,7 +306,7 @@ final class SegmentationWindow: NSWindowController {
         do {
             try openReviewAction?()
         } catch {
-            log("O IsiX não abriu a revisão. Procure a série com sufixo _TotalSegmentator na lista do estudo.")
+            log("O IsiX não abriu a revisão. Procure a série pelo modelo na lista do estudo.")
         }
     }
 
@@ -322,8 +357,6 @@ final class SegmentationWindow: NSWindowController {
     @objc private func run() {
         guard let model = selectedModel, model.ready else { return }
         do {
-            let device = backend.indexOfSelectedItem != 0 ? "cpu"
-                : offersHalfPrecision && halfPrecision.state == .on ? "gpu-half" : "gpu"
             try start(model, selectedProfile, device)
         } catch let failure as PluginFailure {
             status.stringValue = failure.message
@@ -335,6 +368,7 @@ final class SegmentationWindow: NSWindowController {
     }
 
     @objc private func stop() {
+        cancelling = true
         cancelButton.isEnabled = false
         status.stringValue = "Cancelando…"
         log(status.stringValue)
