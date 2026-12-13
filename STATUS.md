@@ -13,7 +13,7 @@ Atualizado em 13 de dezembro de 2026. O projeto segue na Etapa 1.
 
 ## Pendências atuais
 
-- Validar a 1.8.1 no IsiX. Conferir a importação do SEG, a série colorida com TotalSegmentator e MONAI, a abertura e o atalho. Inspecionar alinhamento em axial, coronal e sagital. Exercitar **Ajustar GPU** com pesos presentes e o cancelamento na interface.
+- Detalhar a cobertura da validação da 1.8.1 no IsiX por modelo, plano, importação, atalho de revisão e ajuste de GPU.
 - Exercitar cancelamento, troca ou fechamento da série durante a tarefa e recuperação/limpeza de temporários após encerramento abrupto.
 - Completar os testes de famílias do catálogo não cobertas pelos benchmarks existentes. Resultado de máscara vazia e desempenho não demonstram acurácia anatômica.
 - Fechar os requisitos de distribuição assinada e revisar licenças de pesos antes de empacotar ou redistribuir modelos.
@@ -28,7 +28,8 @@ Os benchmarks abaixo são medições das amostras indicadas e não constituem va
 - O painel oferece **Ajustar GPU** na precisão selecionada com pesos disponíveis e distingue falha, cancelamento e conclusão do ajuste. Após instalar pesos com GPU, ajusta f32 e depois f16 compatível. Em CPU, o ajuste pode ser iniciado depois.
 - O patch JPEG 2000 e HTJ2K usa o FrameReader e limita a reinterpretação ao erro tipado de sinal. A TC com um corte truncado foi rejeitada pelo motor com código 4, sem SEG, RGBA ou result.json.
 - No Apple M4, macOS 27.2.1 ARM64 e Rust 1.100.1, os builds offline do plugin e do motor passaram. Passaram 8 testes do adaptador, 7 do domínio e 1 de equivalência sintética Metal f32 contra CPU. O painel e o runner passaram no teste AppKit com motor simulado, incluindo argumentos do ajuste, falha e cancelamento sem processo órfão. Nove cenários adicionais exercitaram o fluxo do plugin com o SDK e o motor simulado, incluindo falha em f32, falha ou cancelamento em f16 após f32, CPU, ajuste manual e fechamento sem atualização tardia.
-- O instalador atualizou o bundle para 1.8.1, build 15, com o IsiX encerrado. As duas assinaturas e a identidade do motor foram verificadas. Pesos de TotalSegmentator v3 3 mm e MONAI 3 mm disponíveis. Abertura na interface, importação e revisão visual aguardam o teste do usuário.
+- O instalador atualizou o bundle para 1.8.1, build 15, com o IsiX encerrado. As duas assinaturas e a identidade do motor foram verificadas. Pesos de TotalSegmentator v3 3 mm e MONAI 3 mm disponíveis.
+- Em 13/12/2026, o usuário confirmou que o teste da 1.8.1 no IsiX deu certo. O relato confirma o resultado geral do teste.
 
 ### Comparação 1.8 × 1.8.1
 
