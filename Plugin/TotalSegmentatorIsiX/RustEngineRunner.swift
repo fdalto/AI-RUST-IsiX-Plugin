@@ -127,14 +127,14 @@ struct RustEngineRunner: Sendable {
     }
 
     func installWeights(for model: SegmentationModel) async throws {
-        try await execute(["provision", weights.path, model.key])
+        try await execute(["provision", weights.path, model.key], operation: "a instalação dos pesos")
     }
 
     /// Runs the model once on a synthetic volume so that the GPU kernel
-    /// measurements of the first use are done now and kept with the weights.
+    /// measurements of the first use can be done before segmenting.
     /// `device` is `gpu`, or `gpu-half` for the half-precision kernels.
-    func warmUp(for model: SegmentationModel, device: String = "gpu") async throws {
-        try await execute(["warmup", weights.path, device, model.key])
+    func warmUp(for model: SegmentationModel, device: String) async throws {
+        try await execute(["warmup", weights.path, device, model.key], operation: "o ajuste da GPU")
     }
 
     func segment(_ manifest: SeriesManifest, backend: String, preview: Bool, in directory: URL,
@@ -156,7 +156,7 @@ struct RustEngineRunner: Sendable {
         return result
     }
 
-    private func execute(_ arguments: [String], progressFile: URL? = nil,
+    private func execute(_ arguments: [String], operation: String = "a execução", progressFile: URL? = nil,
                          cancelled: @Sendable () -> Bool = { false },
                          report: @Sendable (String) async -> Void = { _ in }) async throws {
         guard FileManager.default.isExecutableFile(atPath: binary.path) else {
@@ -201,7 +201,7 @@ struct RustEngineRunner: Sendable {
         }
         if cancelled() || Task.isCancelled { throw CancellationError() }
         guard process.terminationReason == .exit else {
-            throw PluginFailure("O motor foi encerrado durante a segmentação. Verifique a memória disponível.")
+            throw PluginFailure("O motor foi encerrado durante \(operation). Verifique a memória disponível.")
         }
         switch process.terminationStatus {
         case 0: return

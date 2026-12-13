@@ -401,7 +401,7 @@ fn segment(root: &Path, device: DevicePref, manifest: &Path, output: &Path) -> R
     }).collect();
     let source = open_header(&paths[0]).map_err(|_| Failure("series"))?;
     let params = seg_identity(ExportParams::for_study(&study), &source);
-    let review_description = review_description(&source);
+    let review_description = review_description(&source, entry.key);
     let (date, time) = today();
     let context = SegWriteCtx {
         study_uid, for_uid: &volume.frame_of_reference_uid, date: &date, time: &time,
@@ -523,13 +523,41 @@ fn seg_identity(mut params: ExportParams, source: &InMemDicomObject) -> ExportPa
     params
 }
 
-fn review_description(source: &InMemDicomObject) -> String {
-    const SUFFIX: &str = "_TotalSegmentator";
+fn review_description(source: &InMemDicomObject, model: &str) -> String {
+    let suffix = match model {
+        "total_fast" => "TotalSegmentator_v2_3mm",
+        "total" => "TotalSegmentator_v2_1.5mm",
+        "total_fastest" => "TotalSegmentator_v2_6mm",
+        "total_v3_fast" => "TotalSegmentator_v3_3mm",
+        "total_v3" => "TotalSegmentator_v3_1.5mm",
+        "total_v3_fastest" => "TotalSegmentator_v3_6mm",
+        "total_v3_small_fast" => "TotalSegmentator_v3_Small_3mm",
+        "total_v3_small" => "TotalSegmentator_v3_Small_1.5mm",
+        "body_fast" => "TotalSegmentator_Body_6mm",
+        "body" => "TotalSegmentator_Body_1.5mm",
+        "monai_wholebody_lowres" => "MONAI_3mm",
+        "monai_wholebody" => "MONAI_1.5mm",
+        key => key,
+    };
     let original = str_of(source, tags::SERIES_DESCRIPTION)
         .or_else(|| str_of(source, tags::PROTOCOL_NAME))
         .unwrap_or_else(|| "TC".into());
-    let prefix: String = original.chars().take(64 - SUFFIX.len()).collect();
-    format!("{}{SUFFIX}", prefix.trim_end())
+    let prefix: String = original.chars()
+        .map(|character| if character == '\\' || character.is_control() { ' ' } else { character })
+        .take(64 - 1 - suffix.len())
+        .collect();
+    format!("{}_{suffix}", prefix.trim_end())
+}
+
+#[cfg(test)]
+#[test]
+fn review_names_keep_distinct_suffixes_with_long_source_descriptions() {
+    let mut source = InMemDicomObject::new_empty();
+    source.put(dicom_core::DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, "測".repeat(70)));
+    let names: HashSet<_> = CATALOG.iter().map(|entry| review_description(&source, entry.key)).collect();
+    assert_eq!(names.len(), CATALOG.len());
+    assert!(names.iter().all(|name| name.chars().count() == 64));
+    assert_eq!(review_description(&InMemDicomObject::new_empty(), "monai_wholebody"), "TC_MONAI_1.5mm");
 }
 
 fn write_preview(volume: &Volume, labels: &[u8], seg: &SegSeries, ids: &[u8], output: &Path) -> Result<()> {
@@ -794,7 +822,8 @@ mod tests {
             source.put(dicom_core::DataElement::new(tag, vr, value.to_string()));
         }
         source.put(dicom_core::DataElement::new(tags::SERIES_DESCRIPTION, VR::LO, "TC axial".to_string()));
-        assert_eq!(review_description(&source), "TC axial_TotalSegmentator");
+        assert_eq!(review_description(&source, "total_v3_fast"), "TC axial_TotalSegmentator_v3_3mm");
+        assert_eq!(review_description(&source, "monai_wholebody_lowres"), "TC axial_MONAI_3mm");
         let params = seg_identity(ExportParams::for_study(&Default::default()), &source);
         let context = SegWriteCtx {
             study_uid: &seg.study_uid, for_uid: &volume.frame_of_reference_uid, date: "20261206",

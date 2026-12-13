@@ -1,33 +1,48 @@
 # Estado atual
 
-Atualizado em 10 de dezembro de 2026. O projeto está na Etapa 1.
+Atualizado em 13 de dezembro de 2026. O projeto segue na Etapa 1.
 
-## Implementação
+## Resumo
 
-- Bundle Swift com menu, janela, seleção de backend, validação da TC, cancelamento e importação pelo SDK.
-- Adaptador Rust com provisionamento, validação física da série e geração de DICOM SEG binário.
-- Scripts de build, assinatura local, instalação, provisionamento e teste com TC anonimizada.
+- O [PR #1](https://github.com/fdalto/AI-RUST-IsiX-Plugin/pull/1) foi integrado na `main` em `abe736b`, com conteúdo idêntico à revisão auditada `bfea11d`. A versão de teste 1.8.1, build 15, prepara os ajustes posteriores à integração.
 
-## Verificado
+- O bundle Swift, o executável Rust e os scripts de build e provisionamento estão implementados para macOS ARM64 e IsiXPluginKit API 1.
+- O adaptador expõe 30 opções de modelos CT, provisionamento explícito, escolha de GPU Metal ou CPU, inferência local, exportação DICOM SEG e série colorida opcional de revisão.
+- O motor valida a geometria da grade em relação aos cortes de origem e grava as referências no SEG. Pesos são mantidos localmente fora do Git.
+- Builds ARM64, testes sintéticos de geometria e leitura do SEG, provisionamento offline e inferências documentadas em CPU e Metal foram executados. Os detalhes e limites estão no histórico abaixo e em `docs/UPSTREAM_AUDIT.md`.
 
-- Bundle Release ARM64 compilado com Xcode 27.2. Passou na verificação estática do template IsiXPluginKit API 1.
-- CLI de referência `seg_cli` e adaptador Rust compilados em Release ARM64 a partir da cópia RDS 0.12.13. O catálogo da CLI confirma `total_fast`, TC, 117 classes e indicação Apache 2.0.
-- Três testes sintéticos do motor passaram. Cobrem ordenação oblíqua, rejeição de deslocamento e inversão, e reabertura do SEG binário com quadros fora de fronteira de byte.
-- Pesos de `total_fast` baixados e convertidos pelo RDS em `build/models/`. O comando `status` respondeu `ready: true` e os checksums locais passaram.
-- Bundle, motor e pesos instalados no perfil local. O motor instalado confirmou a disponibilidade dos pesos.
-- O teste com uma fase de TC anonimizada da coleção TCIA 4D-Lung gerou DICOM SEG em CPU (10 threads). Foram 37,63 s no total, 37,34 s de inferência e 0,13 s de exportação. Esse teste concorria com outra execução e serve como verificação funcional.
+## Pendências atuais
 
-- O mesmo teste gerou DICOM SEG em GPU Apple M4 via Metal com acesso à rede bloqueado por `sandbox-exec`. Foram 20,28 s no total, 20,06 s de inferência, 0,11 s de exportação, RSS máximo de 2.282.504.192 bytes e pico de footprint de 6.337.988.960 bytes. As duas execuções nativas usaram o cache local provisionado.
+- Detalhar a cobertura da validação da 1.8.1 no IsiX por modelo, plano, importação, atalho de revisão e ajuste de GPU.
+- Exercitar cancelamento, troca ou fechamento da série durante a tarefa e recuperação/limpeza de temporários após encerramento abrupto.
+- Completar os testes de famílias do catálogo não cobertas pelos benchmarks existentes. Resultado de máscara vazia e desempenho não demonstram acurácia anatômica.
+- Fechar os requisitos de distribuição assinada e revisar licenças de pesos antes de empacotar ou redistribuir modelos.
 
-## Pendências de aceitação
+Veja a [auditoria upstream](docs/UPSTREAM_AUDIT.md), as [instruções de instalação](docs/INSTALL.md), a [arquitetura](ARCHITECTURE.md) e o [roteiro](ROADMAP.md).
 
-- Abrir o IsiX 6.1.2 com a versão 1.1 instalada, confirmar o carregamento do bundle e validar visualmente o resultado importado em múltiplos planos, incluindo lateralidade.
-- Exercitar cancelamento e troca de exame dentro do host, recuperação de arquivos temporários após encerramento abrupto e distribuição assinada.
-- Confirmar as condições de redistribuição de um pacote que inclua pesos.
+Os benchmarks abaixo são medições das amostras indicadas e não constituem validação clínica.
 
-Veja a [auditoria upstream](docs/UPSTREAM_AUDIT.md) e as [instruções locais](docs/INSTALL.md).
+## Versão 1.8.1 — ajustes pós-merge
 
-A amostra usada no teste funcional veio da coleção pública [TCIA 4D-Lung](https://doi.org/10.7937/K9/TCIA.2016.ELN8YGLE), distribuída com o RDS. Os tempos representam uma série e uma execução observada por backend.
+- O motor registra o modelo no sufixo da revisão colorida, com versão e resolução nas variantes TotalSegmentator e MONAI. A descrição DICOM preserva o sufixo dentro de 64 caracteres, e a revisão continua opcional e desmarcada.
+- O painel oferece **Ajustar GPU** na precisão selecionada com pesos disponíveis e distingue falha, cancelamento e conclusão do ajuste. Após instalar pesos com GPU, ajusta f32 e depois f16 compatível. Em CPU, o ajuste pode ser iniciado depois.
+- O patch JPEG 2000 e HTJ2K usa o FrameReader e limita a reinterpretação ao erro tipado de sinal. A TC com um corte truncado foi rejeitada pelo motor com código 4, sem SEG, RGBA ou result.json.
+- No Apple M4, macOS 27.2.1 ARM64 e Rust 1.100.1, os builds offline do plugin e do motor passaram. Passaram 8 testes do adaptador, 7 do domínio e 1 de equivalência sintética Metal f32 contra CPU. O painel e o runner passaram no teste AppKit com motor simulado, incluindo argumentos do ajuste, falha e cancelamento sem processo órfão. Nove cenários adicionais exercitaram o fluxo do plugin com o SDK e o motor simulado, incluindo falha em f32, falha ou cancelamento em f16 após f32, CPU, ajuste manual e fechamento sem atualização tardia.
+- O instalador atualizou o bundle para 1.8.1, build 15, com o IsiX encerrado. As duas assinaturas e a identidade do motor foram verificadas. Pesos de TotalSegmentator v3 3 mm e MONAI 3 mm disponíveis.
+- Em 13/12/2026, o usuário confirmou que o teste da 1.8.1 no IsiX deu certo. O relato confirma o resultado geral do teste.
+
+### Comparação 1.8 × 1.8.1
+
+- TC anonimizada de 183 cortes de 512 × 512, TotalSegmentator v3 3 mm, perfil Completo, Metal f32, SEG e revisão ligados e rede bloqueada. Apple M4 com 24 GiB, macOS 27.2.1 ARM64. As duas versões compartilharam a mesma cópia privada dos pesos e do cache aquecido. A alimentação do Mac mudou de bateria para fonte após o início da sessão.
+- Três pares em ordem fixa, após o par preliminar. Medianas da 1.8 e 1.8.1, respectivamente, de 21,98 e 22,25 s no processo, 21,44 e 21,71 s em inferência e 3,279 e 3,278 GiB de pico de footprint.
+- Seis pares alternados. Um par coincidiu com suspensão do Mac e ficou fora das medianas (617,39 e 554,53 s de relógio). Nos cinco pares restantes, as medianas da 1.8 e 1.8.1 foram 22,07 e 21,96 s no processo, 21,55 e 21,44 s em inferência e 3,362 e 3,277 GiB de pico de footprint.
+- As 20 saídas tiveram 76 segmentos, 3.477 quadros, zero bits de máscara divergentes por rótulo e SOP, mesma geometria e ordem de cortes e RGBA idêntico. O decodificador do IsiX reabriu os 20 arquivos SEG e confirmou 183 planos em ordem espacial em cada um. A comparação com cache inicialmente vazio e a medição em f16 seguem pendentes.
+
+## Avaliação local do PR #1 em 13/12/2026
+
+- Base `b3fc895` e candidato `bfea11d`, compilado em pasta isolada com `Scripts/build-plugin.sh` e `Scripts/build-engine.sh` após `cargo fetch --locked`. Passaram sete testes do adaptador, seis de espaçamento e codecs do RDS e o teste sintético de GPU contra CPU em f32. O instalador `Scripts/install.sh` concluiu após o encerramento do IsiX. Assinaturas verificadas e pesos disponíveis. O comando `warmup` do motor instalado levou 75,34 s em volume sintético para o modelo testado.
+- Apple M4, macOS 27.2.1 ARM64, Metal f32, TotalSegmentator v3 3 mm (`total_v3_fast`), perfil Completo, mesma TC anonimizada de 183 cortes de 512 × 512, rede bloqueada, SEG e RGBA habilitados. Três pares com cache aquecido, sempre base seguida de candidato. Tempos totais da base de 26,20 / 23,74 / 27,35 s e do PR de 24,54 / 27,12 / 29,15 s. Medianas de inferência de 25,65 e 26,58 s e de pico de footprint de 5,53 e 3,42 GiB, respectivamente. Excluído o par preliminar com compilação concorrente e cache inicial vazio no PR.
+- Nas oito execuções, 76 segmentos e 3.477 quadros com máscaras idênticas por rótulo e SOP, mesma geometria e RGBA idêntico. O decodificador do IsiX confirmou 183 planos em ordem espacial no par preliminar. Sem importação, revisão visual ou medição de f16 nessa avaliação local.
 
 ## Atualização 1.1 — verificação no visualizador
 

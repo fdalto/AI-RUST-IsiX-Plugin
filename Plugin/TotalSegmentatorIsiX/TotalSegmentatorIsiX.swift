@@ -9,7 +9,7 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
     private var reviewShortcut: IsiXObservation?
     private var reviewsBySource: [String: String] = [:]
     private var setup: Task<Void, Never>?
-    private var provisioning: Task<Void, Never>?
+    private var modelOperation: Task<Void, Never>?
     private let engine = RustEngineRunner()
 
     public init() {}
@@ -30,11 +30,9 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
         reviewShortcut?.invalidate()
         reviewShortcut = nil
         reviewsBySource.removeAll()
-        setup?.cancel()
-        provisioning?.cancel()
-        task?.cancel()
-        panel?.close()
-        panel = nil
+        let window = panel
+        closePanel()
+        window?.close()
         context = nil
     }
 
@@ -51,14 +49,14 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
                     throw PluginFailure("A revisão não pôde ser aberta.")
                 }
             } catch {
-                self.panel?.log("O atalho não abriu a revisão. Procure a série com sufixo _TotalSegmentator na lista do estudo.")
+                self.panel?.log("O atalho não abriu a revisão. Procure a série pelo modelo na lista do estudo.")
             }
         }
         return true
     }
 
     private func show(_ viewer: IsiXViewer) throws {
-        if task != nil || provisioning != nil {
+        if task != nil || modelOperation != nil {
             panel?.showWindow(nil)
             return
         }
@@ -74,54 +72,108 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
         let suggested = AnatomicalProfile.suggest(series: series.seriesDescription, study: study?.studyDescription)
         let window = SegmentationWindow(series: series.seriesDescription ?? "TC selecionada", suggested: suggested) { [weak self] model, profile, backend in
             try self?.start(model: model, profile: profile, studyUID: studyUID, seriesUID: seriesUID, slices: series.sliceCount, backend: backend)
-        } install: { [weak self] model in
-            self?.installWeights(for: model)
+        } install: { [weak self] model, usesGPU in
+            let devices: [String] = usesGPU ? (model.runsInHalfPrecision ? ["gpu", "gpu-half"] : ["gpu"]) : []
+            self?.runModelOperation(for: model, install: true, devices: devices)
+        } tune: { [weak self] model, device in
+            self?.runModelOperation(for: model, install: false, devices: [device])
         } cancel: { [weak self] in
             self?.task?.cancel()
-            self?.provisioning?.cancel()
+            self?.modelOperation?.cancel()
+        } onClose: { [weak self] in
+            self?.closePanel()
         }
         panel = window
         window.showWindow(nil)
         setup = Task { [weak window, engine] in
             do {
-                window?.showCatalog(try await engine.modelCatalog())
+                let catalog = try await engine.modelCatalog()
+                try Task.checkCancellation()
+                window?.showCatalog(catalog)
             } catch is CancellationError {
             } catch {
-                window?.showModelError(error.localizedDescription)
+                if !Task.isCancelled { window?.showModelError(error.localizedDescription) }
             }
         }
     }
 
-    private func installWeights(for model: SegmentationModel) {
-        guard task == nil, provisioning == nil, let panel else { return }
-        panel.showInstalling(model)
-        provisioning = Task { [weak self, weak panel, engine] in
-            defer { self?.provisioning = nil }
-            let message: String
-            do {
-                try await engine.installWeights(for: model)
-                panel?.showWarmingUp(model)
-                // Not required: without it the first segmentation measures the kernels.
-                try? await engine.warmUp(for: model)
-                if model.runsInHalfPrecision, !Task.isCancelled {
-                    panel?.showWarmingUp(model, halfPrecision: true)
-                    try? await engine.warmUp(for: model, device: "gpu-half")
+    private func closePanel() {
+        setup?.cancel()
+        modelOperation?.cancel()
+        task?.cancel()
+        panel = nil
+    }
+
+    private func runModelOperation(for model: SegmentationModel, install: Bool, devices: [String]) {
+        guard task == nil, modelOperation == nil, let panel else { return }
+        if install {
+            panel.showInstalling(model)
+        } else {
+            panel.beginTuning()
+        }
+        modelOperation = Task { [weak self, weak panel, engine] in
+            defer { self?.modelOperation = nil }
+            if install {
+                let message: String
+                let installed: Bool
+                do {
+                    try await engine.installWeights(for: model)
+                    message = "Pesos instalados para \(model.title)."
+                    installed = true
+                } catch is CancellationError {
+                    message = "Instalação dos pesos cancelada."
+                    installed = false
+                } catch {
+                    message = "Falha ao instalar os pesos. Confira a conexão e o espaço em disco."
+                    installed = false
                 }
-                message = "Pesos instalados para \(model.title)."
-            } catch is CancellationError {
-                message = "Instalação dos pesos cancelada."
-            } catch {
-                message = "Falha ao instalar os pesos. Confira a conexão e o espaço em disco."
+
+                // Refresh even when provisioning was cancelled after writing weights.
+                if let panel, panel === self?.panel {
+                    if let catalog = try? await Task.detached(operation: { try await engine.modelCatalog() }).value,
+                       panel === self?.panel {
+                        panel.showCatalog(catalog)
+                    }
+                }
+                guard panel === self?.panel else { return }
+                guard installed, !devices.isEmpty else {
+                    let note = installed ? " Se desejar, selecione GPU e clique em Ajustar GPU." : ""
+                    panel?.showFinished(message + note)
+                    return
+                }
+                panel?.log(message)
             }
-            if let catalog = try? await Task.detached(operation: { try await engine.modelCatalog() }).value {
-                panel?.showCatalog(catalog)
+
+            var tuned: [String] = []
+            for device in devices {
+                let precision = device == "gpu-half" ? "f16" : "f32"
+                let completed = tuned.isEmpty ? "" : " Ajuste concluído em \(tuned.joined(separator: ", "))."
+                do {
+                    try Task.checkCancellation()
+                    panel?.showWarmingUp(model, precision: precision)
+                    try await engine.warmUp(for: model, device: device)
+                    tuned.append(precision)
+                    if panel === self?.panel { panel?.log("GPU ajustada para \(model.title) em \(precision).") }
+                } catch is CancellationError {
+                    if panel === self?.panel {
+                        panel?.showFinished("Ajuste da GPU cancelado em \(precision).\(completed)")
+                    }
+                    return
+                } catch {
+                    if panel === self?.panel {
+                        panel?.showFinished("Falha ao ajustar a GPU em \(precision).\(completed) Tente novamente em Ajustar GPU.")
+                    }
+                    return
+                }
             }
-            panel?.showFinished(message)
+            if panel === self?.panel {
+                panel?.showFinished("Ajuste da GPU concluído para \(model.title) em \(tuned.joined(separator: " e ")).")
+            }
         }
     }
 
     private func start(model: SegmentationModel, profile: AnatomicalProfile, studyUID: String, seriesUID: String, slices: Int, backend: String) throws {
-        guard task == nil, provisioning == nil, let context, let panel else { return }
+        guard task == nil, modelOperation == nil, let context, let panel else { return }
         let database = try context.database()
         let images = try database.images(inSeries: seriesUID)
         let instances = images.compactMap { image -> SeriesManifest.Instance? in
@@ -253,7 +305,7 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
                     }
                 }
                 panel?.setReviewAction(open)
-                panel?.log("Série com sufixo _TotalSegmentator importada no estudo.")
+                panel?.log("Série de revisão importada no estudo.")
                 do {
                     try open()
                     panel?.log("Revisão aberta automaticamente.")
@@ -314,7 +366,8 @@ public final class TotalSegmentatorIsiX: IsiXPlugin {
     private static func reviewVolume(result: EngineResult, folder: URL, manifest: SeriesManifest) throws -> ReviewVolume {
         guard result.preview == "ready", let series = result.previewSeries,
               IsiXDatabase.isValidUID(series), series != result.segSeries, series != result.series,
-              let description = result.previewDescription, description.hasSuffix("_TotalSegmentator"),
+              let description = result.previewDescription, !description.isEmpty,
+              description.unicodeScalars.count <= 64, !description.contains("\\"),
               let dimensions = result.dimensions, dimensions.count == 3,
               let sops = result.orderedSOPs, let source = sops.first, sops.count == manifest.instances.count,
               sops.count == dimensions[2], Set(sops) == Set(manifest.instances.map(\.uid)),
